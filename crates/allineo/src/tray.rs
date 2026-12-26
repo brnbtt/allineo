@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::paths::APP;
-use crate::win::{AGENT_CLASS, wide};
+use crate::win::{agent_class, wide};
 
 pub const WM_TRAY: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 const ICON_ID: u32 = 1;
@@ -32,7 +32,7 @@ pub fn taskbar_created() -> u32 {
 /// A hidden top-level window (message-only windows don't get the "taskbar created" broadcast,
 /// and the settings window finds the agent by this window's class).
 pub fn create_window(proc_: WNDPROC) -> Result<HWND, String> {
-    let class = wide(AGENT_CLASS);
+    let class = wide(&agent_class());
     // SAFETY: registering a class / creating a hidden window we own.
     unsafe {
         let instance = GetModuleHandleW(null());

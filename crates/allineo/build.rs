@@ -12,6 +12,7 @@ mod icon;
 fn main() {
     println!("cargo:rerun-if-changed=src/icon.rs");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=ALLINEO_ID"); // the hook DLL is named after it too
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     build_hook(&out);
     embed_resources(&out);

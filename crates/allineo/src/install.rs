@@ -7,14 +7,14 @@ use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 
 use crate::config::Config;
-use crate::paths::{self, APP};
+use crate::paths::{self, APP, ID};
 use crate::{icon, win};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 fn uninstall_key() -> String {
-    format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP}")
+    format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{ID}")
 }
 
 pub fn is_installed() -> bool {
@@ -52,9 +52,9 @@ pub fn install(cfg: &Config) -> Result<(), String> {
 pub fn set_autostart(on: bool) -> io::Result<()> {
     let (run, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
     if on {
-        run.set_value(APP, &format!("\"{}\" agent", paths::installed_exe().display()))
+        run.set_value(ID, &format!("\"{}\" agent", paths::installed_exe().display()))
     } else {
-        match run.delete_value(APP) {
+        match run.delete_value(ID) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
@@ -82,7 +82,7 @@ fn register_uninstaller(exe: &Path) -> io::Result<()> {
     let exe_s = exe.display().to_string();
     let icon = paths::icon_file();
     let size_kb = std::fs::metadata(exe).map(|m| m.len() / 1024).unwrap_or(0) as u32;
-    key.set_value("DisplayName", &APP)?;
+    key.set_value("DisplayName", &ID)?;
     key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION"))?;
     key.set_value("Publisher", &format!("{APP} (open source)"))?;
     key.set_value("DisplayIcon", &if icon.is_file() { icon.display().to_string() } else { exe_s.clone() })?;

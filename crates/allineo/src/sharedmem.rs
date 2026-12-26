@@ -1,6 +1,6 @@
 use std::ptr::null;
 
-use allineo_core::shared::{SHARED_NAME, SharedBlock, Snapshot};
+use allineo_core::shared::{SharedBlock, Snapshot, shared_name};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
@@ -16,7 +16,7 @@ pub struct SharedMemory {
 
 impl SharedMemory {
     pub fn create() -> Result<Self, String> {
-        let name = wide(SHARED_NAME);
+        let name = wide(&shared_name());
         let size = size_of::<SharedBlock>();
         // SAFETY: plain Win32 calls with valid arguments.
         unsafe {

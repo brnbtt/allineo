@@ -1,6 +1,6 @@
 //! Small Win32 helpers, and how the settings window talks to the background agent.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
@@ -18,10 +18,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
-use crate::paths::APP;
+use crate::paths::{APP, ID};
 
 /// Window class of the agent's hidden window (also its tray icon's owner).
-pub const AGENT_CLASS: &str = "allineo.agent";
+pub fn agent_class() -> String {
+    format!("{ID}.agent")
+}
 /// Settings changed: re-read `config.json`.
 pub const WM_AGENT_RELOAD: u32 = WM_APP + 10;
 /// Exit (uninstall, update).
@@ -95,7 +97,7 @@ pub fn style_title_bar(hwnd: *mut core::ffi::c_void, caption: u8, border: u8, te
 // ---------------------------------------------------------------------------------------------
 
 fn agent_window() -> HWND {
-    unsafe { FindWindowW(wide(AGENT_CLASS).as_ptr(), null()) }
+    unsafe { FindWindowW(wide(&agent_class()).as_ptr(), null()) }
 }
 
 pub fn agent_running() -> bool {
@@ -157,7 +159,7 @@ pub struct SingleSettings(HANDLE);
 impl SingleSettings {
     pub fn acquire() -> Option<Self> {
         unsafe {
-            let h = CreateMutexW(null(), 0, wide("Local\\allineo.settings").as_ptr());
+            let h = CreateMutexW(null(), 0, wide(&format!("Local\\{ID}.settings")).as_ptr());
             if h.is_null() {
                 return None;
             }
@@ -181,7 +183,7 @@ pub fn focus_settings() {
     unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> BOOL {
         let mut title = [0u16; 32];
         let n = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) }.max(0) as usize;
-        if String::from_utf16_lossy(&title[..n]) == APP && owned_by_us(hwnd) {
+        if String::from_utf16_lossy(&title[..n]) == ID && owned_by_us(hwnd) {
             unsafe { *(found as *mut HWND) = hwnd };
             return 0;
         }
@@ -199,20 +201,24 @@ pub fn focus_settings() {
 
 /// Whether `hwnd` belongs to a process running an exe with our name.
 fn owned_by_us(hwnd: HWND) -> bool {
-    let ours = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    let name = |p: PathBuf| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let ours = std::env::current_exe().ok().and_then(name);
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    ours.is_some() && process_path(pid).and_then(name) == ours
+}
+
+/// The exe process `pid` runs.
+pub fn process_path(pid: u32) -> Option<PathBuf> {
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
-            return false;
+            return None;
         }
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
         CloseHandle(process);
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_lowercase());
-        ok && name.is_some() && name == ours
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
     }
 }

@@ -15,7 +15,9 @@ use crate::geom::{Insets, Rect};
 /// Hooks keep this section open for as long as their app runs, across agent restarts and
 /// updates. Bump `VERSION` **and** the name whenever the layout changes, so an old hook in a
 /// long-running app never reads a newer layout.
-pub const SHARED_NAME: &str = "Local\\allineo.shared.v1";
+pub fn shared_name() -> String {
+    format!("Local\\{}.shared.v1", crate::ID)
+}
 pub const MAGIC: u32 = u32::from_le_bytes(*b"WMAG");
 pub const VERSION: u32 = 1;
 pub const MAX_WINDOWS: usize = 256;

@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
-/// The app's name, used for the install folder, registry keys and window titles.
+/// The app's name, as people see it.
 pub const APP: &str = "allineo";
+/// What the install folder, registry entries, mutexes and window titles are named after: the same,
+/// except in a preview build.
+pub use allineo_core::ID;
 
 fn local_appdata() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -12,15 +15,15 @@ fn local_appdata() -> PathBuf {
 
 /// Everything the app owns lives here, so uninstalling is a single folder delete.
 pub fn install_dir() -> PathBuf {
-    local_appdata().join("Programs").join(APP)
+    local_appdata().join("Programs").join(ID)
 }
 
 pub fn installed_exe() -> PathBuf {
-    install_dir().join(format!("{APP}.exe"))
+    install_dir().join(format!("{ID}.exe"))
 }
 
 pub fn icon_file() -> PathBuf {
-    install_dir().join(format!("{APP}.ico"))
+    install_dir().join(format!("{ID}.ico"))
 }
 
 pub fn config_file() -> PathBuf {
@@ -30,7 +33,7 @@ pub fn config_file() -> PathBuf {
 /// The hook DLL is unpacked here. Apps that used it keep it loaded until they exit, so it can't
 /// live in the install folder (it would block uninstalling and updating).
 pub fn hook_dir() -> PathBuf {
-    std::env::temp_dir().join(APP)
+    std::env::temp_dir().join(ID)
 }
 
 pub fn start_menu_shortcut() -> PathBuf {
@@ -38,7 +41,7 @@ pub fn start_menu_shortcut() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| local_appdata().join("..").join("Roaming"))
         .join(r"Microsoft\Windows\Start Menu\Programs")
-        .join(format!("{APP}.lnk"))
+        .join(format!("{ID}.lnk"))
 }
 
 pub fn same_path(a: &Path, b: &Path) -> bool {

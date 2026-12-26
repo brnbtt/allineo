@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use allineo_core::Session;
 use allineo_core::engine::edges;
 use allineo_core::geom::{Insets, Rect};
-use allineo_core::shared::{SHARED_NAME, SharedBlock};
+use allineo_core::shared::{SharedBlock, shared_name};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
@@ -50,7 +50,7 @@ struct Active {
 fn shared() -> Option<&'static SharedBlock> {
     let mut p = SHARED.load(Ordering::Acquire);
     if p.is_null() {
-        let name: Vec<u16> = SHARED_NAME.encode_utf16().chain(Some(0)).collect();
+        let name: Vec<u16> = shared_name().encode_utf16().chain(Some(0)).collect();
         // SAFETY: plain Win32 calls; the view is never unmapped, the DLL is
         // pinned for the lifetime of the process once it does real work.
         unsafe {
@@ -98,7 +98,7 @@ macro_rules! trace {
     ($($arg:tt)*) => {
         if cfg!(debug_assertions) {
             use std::io::Write;
-            let path = std::env::temp_dir().join("allineo").join("hook.log");
+            let path = std::env::temp_dir().join(allineo_core::ID).join("hook.log");
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 let _ = writeln!(f, "[{}] {}", std::process::id(), format_args!($($arg)*));
             }

@@ -4,7 +4,7 @@ use std::time::Duration;
 use eframe::egui::{self, Align, Layout, Margin, RichText, Vec2};
 
 use crate::config::Config;
-use crate::paths::{self, APP};
+use crate::paths::{self, APP, ID};
 use crate::theme::{self, BG, RowGlyph, TEXT, TEXT_2, TEXT_3, semibold};
 use crate::{icon, install, win};
 
@@ -70,8 +70,8 @@ pub fn run_settings() -> Result<(), String> {
         let _ = win::start_agent(&paths::installed_exe());
     }
     eframe::run_native(
-        APP,
-        native_options(APP, [WIDTH, HEIGHT]),
+        ID,
+        native_options(ID, [WIDTH, HEIGHT]),
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
             Ok(Box::new(SettingsApp {

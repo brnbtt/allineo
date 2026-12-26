@@ -21,6 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::Config;
 use crate::hooklib::HookLib;
+use crate::paths::ID;
 use crate::sharedmem::SharedMemory;
 use crate::win::{WM_AGENT_QUIT, WM_AGENT_RELOAD, wide};
 use crate::{snapshot, tray};
@@ -226,6 +227,9 @@ impl Agent {
         if tid == 0 {
             return;
         }
+        if allineo_core::PREVIEW && !next_to_us(pid) {
+            return; // an installed allineo may be running: two magnets on one window would fight
+        }
         if !same_architecture(pid) {
             log!("skipping {hwnd:?}: 32-bit process (not supported yet)");
             return;
@@ -266,6 +270,13 @@ impl Agent {
     }
 }
 
+/// Whether process `pid` runs an exe from our own folder (a preview build's test windows).
+fn next_to_us(pid: u32) -> bool {
+    let folder = |p: std::path::PathBuf| p.parent().map(|d| d.to_string_lossy().to_lowercase());
+    let ours = std::env::current_exe().ok().and_then(folder);
+    ours.is_some() && crate::win::process_path(pid).and_then(folder) == ours
+}
+
 /// The hook DLL has to match the bitness of the target process. Only the native (64-bit) DLL
 /// ships for now.
 fn same_architecture(pid: u32) -> bool {
@@ -286,7 +297,7 @@ struct SingleInstance(HANDLE);
 
 impl SingleInstance {
     fn acquire() -> Option<Self> {
-        let name = wide("Local\\allineo.agent");
+        let name = wide(&format!("Local\\{ID}.agent"));
         // SAFETY: valid NUL-terminated name.
         unsafe {
             let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());

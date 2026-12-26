@@ -121,8 +121,8 @@ fight each other.
 <details>
 <summary><b>How do I uninstall it?</b></summary>
 <br>
-Go to <b>Settings → Apps → Installed apps → allineo → Uninstall</b>, or press <b>uninstall</b> in
-allineo's settings. It removes everything.
+Go to <b>Settings → Apps → Installed apps → allineo → Uninstall</b>, or press <b>uninstall</b>
+under <b>more settings</b> in allineo. It removes everything.
 </details>
 
 ## Under the hood

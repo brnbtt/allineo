@@ -137,7 +137,7 @@ drawn, except one a minute for the small clock; minimised, none at all.
 The window has one height (584) that never changes; sections take turns opening and the live desktop
 gives up the room they need. Everything arrives at once when Windows' "animation effects" are off.
 
-**The tray menu** (`menu.rs`) is the same file as in vibro. Change it in one place and copy it.
+**The tray menu** (`menu.rs`) stands on its own, so other apps can use the same file.
 
 ## Building
 

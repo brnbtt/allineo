@@ -123,7 +123,21 @@ Install details (no admin rights):
 - a Start menu shortcut that opens the settings.
 
 The settings window saves `config.json` and posts a message to the agent's hidden window
-(class `allineo.agent`), which reloads it. Pausing from the tray writes the same file.
+(class `allineo.agent`), which reloads it. Pausing from the tray writes the same file and tells an open
+settings window.
+
+Installing, failing to install and uninstalling all happen inside that window. Uninstalling from
+Windows Settings opens it with the question already asked, or asks it in the window that's already open.
+
+**The live desktop** at the top of the window (`scene.rs`) runs `allineo_core::Session`, the engine that
+runs inside other apps, in whole pixels and with the settings scaled exactly as for a real drag. It
+only draws: `Session::held` tells it what the window is stopped at. When nothing moves, no frames are
+drawn, except one a minute for the small clock; minimised, none at all.
+
+The window has one height (584) that never changes; sections take turns opening and the live desktop
+gives up the room they need. Everything arrives at once when Windows' "animation effects" are off.
+
+**The tray menu** (`menu.rs`) is shared with vibro and comprimo as is. Change it in one place and copy it.
 
 ## Building
 
@@ -154,6 +168,26 @@ $env:ALLINEO_DRAG_STEP = 1; .\target\debug\examples\dragtest.exe  # a creep: the
 then converted with ffmpeg's palette filters (720 px wide, 25 fps, 96 colours, Bayer dithering).
 It puts up a full-screen backdrop, so nothing else on screen ends up in the recording.
 
+### Trying a build beside an installed allineo
+
+```powershell
+$env:ALLINEO_ID = "allineo-preview"; cargo build --release -p allineo
+```
+
+The copy keeps its own folder, settings, registry entries, start-up entry and tray icon, and its magnet
+only acts on windows of programs in its own folder, so it never fights an installed allineo over a
+window. The live desktop in its settings behaves exactly like the real thing. Uninstall it from its own
+settings.
+
+### Pictures
+
+With `--features capture` the window plays a script instead of listening to the mouse and keyboard, off
+screen and with its own clock, and saves pictures or frames (`src/capture.rs` lists the commands):
+
+```powershell
+$env:ALLINEO_SCRIPT = "script.txt"; .\target\release\allineo.exe
+```
+
 Debug builds log to `%TEMP%\allineo\agent.log` and `%TEMP%\allineo\hook.log`.
 
 ### Releasing
@@ -167,7 +201,7 @@ tests, builds and attaches `allineo.exe` to a GitHub release.
 crates/
   allineo-core/   snapping engine, geometry, config, shared-memory layout (no dependencies)
   allineo-hook/   cdylib loaded into the dragged window's process
-  allineo/        the app: settings window, agent, tray, install
+  allineo/        the app: settings window (ui, scene, theme), agent, tray, menu, install
     examples/dragtest.rs   end-to-end tests with synthetic mouse input
     examples/demo.rs       records the README demo
 ```

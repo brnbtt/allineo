@@ -1,439 +1,386 @@
-//! Visual language (shared with comprimo): near-black layered surfaces, hairline borders, white
-//! as the only accent, Segoe UI in three weights.
+//! Colours, type and motion: a flat near-black window, soft corners, Segoe UI in two weights, white
+//! as the only accent. Everything is painted at exact positions, in points (pixels at 100%).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, Ui,
-    Vec2,
+    self, Color32, CornerRadius, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2,
+    vec2,
 };
 
+pub const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
 pub const BG: Color32 = Color32::from_gray(12);
-pub const SURFACE: Color32 = Color32::from_gray(19);
-pub const SURFACE_2: Color32 = Color32::from_gray(28);
-pub const BORDER: Color32 = Color32::from_gray(35);
-pub const BORDER_STRONG: Color32 = Color32::from_gray(58);
+pub const WHITE: Color32 = Color32::WHITE;
 pub const TEXT: Color32 = Color32::from_gray(238);
-pub const TEXT_2: Color32 = Color32::from_gray(156);
-pub const TEXT_3: Color32 = Color32::from_gray(102);
-pub const ACCENT: Color32 = Color32::from_gray(246);
-pub const ON_ACCENT: Color32 = Color32::from_gray(14);
+/// Every grey meant to be read has a contrast of at least 5.9 to 1 on the background.
+pub const SOFT: Color32 = rgb(181, 181, 184);
+pub const QUIET: Color32 = rgb(163, 163, 165);
+pub const SMALL: Color32 = rgb(152, 152, 155);
+pub const FAINT: Color32 = rgb(142, 142, 145);
+pub const ACCENT: Color32 = Color32::from_gray(244);
+pub const ON_ACCENT: Color32 = Color32::from_gray(17);
+pub const HOVER: Color32 = rgb(25, 25, 27);
+pub const PLAIN_BUTTON: Color32 = rgb(48, 48, 52);
+pub const PLAIN_BUTTON_HOVER: Color32 = rgb(62, 62, 67);
+pub const RAISED: Color32 = rgb(38, 38, 41);
+/// The hairline Windows draws around the window.
+pub const OUTLINE: u8 = 34;
+
+// ---------------------------------------------------------------------------------------------
+// Type
+// ---------------------------------------------------------------------------------------------
 
 pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
-pub fn light() -> FontFamily {
-    FontFamily::Name("light".into())
-}
-
 pub fn install(ctx: &egui::Context) {
-    install_fonts(ctx);
-
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = SURFACE;
-    v.faint_bg_color = SURFACE;
-    v.extreme_bg_color = Color32::from_gray(9);
-    v.hyperlink_color = TEXT;
-    v.selection.bg_fill = Color32::from_gray(72);
-    v.selection.stroke = Stroke::new(1.0, TEXT);
-    v.text_cursor.stroke = Stroke::new(1.5, TEXT);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    for (w, bg, stroke) in [
-        (&mut v.widgets.inactive, SURFACE_2, BORDER),
-        (&mut v.widgets.hovered, Color32::from_gray(36), BORDER_STRONG),
-        (&mut v.widgets.active, Color32::from_gray(44), Color32::from_gray(90)),
-        (&mut v.widgets.open, Color32::from_gray(36), BORDER_STRONG),
-    ] {
-        w.bg_fill = bg;
-        w.weak_bg_fill = bg;
-        w.bg_stroke = Stroke::new(1.0, stroke);
-        w.fg_stroke = Stroke::new(1.0, TEXT);
-        w.corner_radius = CornerRadius::same(8);
-        w.expansion = 0.0;
-    }
-    ctx.set_theme(egui::ThemePreference::Dark);
-    ctx.set_visuals_of(egui::Theme::Dark, v);
-    ctx.global_style_mut(|s| {
-        use egui::TextStyle::*;
-        s.text_styles = [
-            (Small, FontId::new(12.0, FontFamily::Proportional)),
-            (Body, FontId::new(14.0, FontFamily::Proportional)),
-            (Button, FontId::new(14.0, FontFamily::Proportional)),
-            (Heading, FontId::new(22.0, semibold())),
-            (Monospace, FontId::new(13.0, FontFamily::Monospace)),
-        ]
-        .into();
-        s.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        s.spacing.button_padding = egui::vec2(14.0, 6.0);
-        s.spacing.interact_size.y = 30.0;
-    });
-}
-
-/// Windows' own Segoe UI in regular, semibold and semilight, with Segoe UI Symbol for glyphs.
-fn install_fonts(ctx: &egui::Context) {
+    // Windows' own Segoe UI in regular and semibold.
     let dir =
         std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts");
     let mut defs = egui::FontDefinitions::default();
-    let mut load = |name: &str, file: &str| -> Option<String> {
-        let bytes = std::fs::read(dir.join(file)).ok()?;
-        defs.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
-        Some(name.to_string())
-    };
-    let regular = load("segoe", "segoeui.ttf");
-    let bold = load("segoe-semibold", "seguisb.ttf");
-    let thin = load("segoe-semilight", "segoeuisl.ttf");
-    let symbol = load("segoe-symbol", "seguisym.ttf");
-
     let fallback = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let family = |first: &Option<String>| -> Vec<String> {
-        [first, &regular, &symbol].into_iter().flatten().cloned().chain(fallback.iter().cloned()).collect()
+    let mut load = |file: &str| -> Option<String> {
+        let bytes = std::fs::read(dir.join(file)).ok()?;
+        defs.font_data.insert(file.into(), Arc::new(egui::FontData::from_owned(bytes)));
+        Some(file.to_string())
     };
-    defs.families.insert(FontFamily::Proportional, family(&None));
-    defs.families.insert(semibold(), family(&bold));
-    defs.families.insert(light(), family(&thin));
+    let (regular, bold) = (load("segoeui.ttf"), load("seguisb.ttf"));
+    let family = |first: Option<&String>| -> Vec<String> {
+        first.into_iter().chain(&regular).cloned().chain(fallback.iter().cloned()).collect()
+    };
+    defs.families.insert(FontFamily::Proportional, family(None));
+    defs.families.insert(semibold(), family(bold.as_ref()));
     ctx.set_fonts(defs);
+
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    ctx.set_visuals_of(egui::Theme::Dark, v);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Building blocks
-// ---------------------------------------------------------------------------------------------
-
-/// A 1px divider spanning the available width.
-pub fn hairline(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, BORDER));
-}
-
-pub fn primary(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).color(ON_ACCENT).family(semibold()))
-        .fill(ACCENT)
-        .stroke(Stroke::NONE)
-        .corner_radius(8)
-        .min_size(Vec2::new(84.0, 32.0))
-}
-
-pub fn secondary(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).color(TEXT))
-        .fill(SURFACE_2)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(8)
-        .min_size(Vec2::new(0.0, 32.0))
-}
-
-pub fn ghost(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).color(TEXT_2)).frame(false)
-}
-
-/// Small round button with a single glyph; only shows a background on hover.
-pub fn round_button(ui: &mut Ui, glyph: &str, tip: &str) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(glyph).size(15.0).color(TEXT_2))
-            .frame_when_inactive(false)
-            .corner_radius(13)
-            .min_size(Vec2::splat(26.0)),
-    )
-    .on_hover_text(tip)
-}
-
-/// `−  12 px  +`. Returns which button was clicked as (minus, plus).
-pub fn stepper(ui: &mut Ui, value: &str, less: &str, more: &str) -> (bool, bool) {
-    // Inside right-aligned layouts egui adds widgets right to left; keep "− value +" reading order.
-    let reversed = ui.layout().prefer_right_to_left();
-    let (mut minus, mut plus) = (false, false);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        let number = |ui: &mut Ui| {
-            ui.add_sized([58.0, 26.0], egui::Label::new(RichText::new(value).color(TEXT)));
-        };
-        if reversed {
-            plus = round_button(ui, "+", more).clicked();
-            number(ui);
-            minus = round_button(ui, "−", less).clicked();
-        } else {
-            minus = round_button(ui, "−", less).clicked();
-            number(ui);
-            plus = round_button(ui, "+", more).clicked();
-        }
-    });
-    (minus, plus)
-}
-
-/// A rounded group of rows, iOS-settings style.
-pub fn group<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, Color32::from_gray(27)))
-        .corner_radius(14)
-        .inner_margin(Margin::symmetric(16, 4))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
-        .inner
-}
-
-/// A quiet lowercase caption above a group, inset to line up with the rows' content.
-pub fn caption(ui: &mut Ui, text: &str) {
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        ui.label(RichText::new(text).size(12.0).color(TEXT_3));
-    });
-    ui.add_space(-2.0);
-}
-
-/// Small glyphs shown at the start of settings rows (16 × 16 points), drawn in the same block
-/// language as the app icon.
 #[derive(Clone, Copy)]
-pub enum RowGlyph {
-    /// Two windows side by side.
-    OtherWindows,
-    /// Two stacked windows with their left edges lined up.
-    Matching,
-    /// A window tucked into the corner of a screen.
-    Screen,
-    /// A window whose edge stops at a neighbour.
-    Resize,
-    /// A horseshoe magnet.
-    Hold,
-    /// Motion lines.
-    Flick,
-    /// A key cap with the ⌃ (control) mark.
-    Key,
-    /// The power symbol.
-    Startup,
-    /// An icon in the taskbar.
-    Tray,
-    /// A circular arrow.
-    Restore,
+pub enum Weight {
+    Regular,
+    Semibold,
+}
+pub use Weight::{Regular, Semibold};
+
+/// Segoe UI's ascent and descent, in units of the font size.
+const ASCENT: f32 = 2210.0 / 2048.0;
+const DESCENT: f32 = 514.0 / 2048.0;
+
+/// Where the baseline goes for a line of `size` centred on `y`: a whole number of points below it, so
+/// neighbours on one line agree and it never wobbles while it moves.
+pub fn baseline(y: f32, size: f32) -> f32 {
+    let (line, up, down) = (1.4 * size, (ASCENT * size).round(), (DESCENT * size).round());
+    y - (line / 2.0 - 0.5).ceil() + ((line - up - down) / 2.0).floor() + up
 }
 
-pub const GLYPH_SIZE: f32 = 16.0;
-const GLYPH_INK: Color32 = Color32::from_gray(214);
-const GLYPH_DIM: Color32 = Color32::from_gray(54);
-
-pub fn glyph_ink() -> Color32 {
-    GLYPH_INK
-}
-
-pub fn row_glyph(ui: &mut Ui, glyph: RowGlyph, ink: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(GLYPH_SIZE), Sense::hover());
-    let p = ui.painter();
-    let o = rect.min;
-    let block = |x0: f32, y0: f32, x1: f32, y1: f32, color: Color32| {
-        p.rect_filled(Rect::from_min_max(o + Vec2::new(x0, y0), o + Vec2::new(x1, y1)), CornerRadius::same(1), color);
+fn galley(p: &Painter, text: &str, size: f32, weight: Weight, color: Color32) -> Arc<egui::Galley> {
+    let family = match weight {
+        Regular => FontFamily::Proportional,
+        Semibold => semibold(),
     };
-    let stroke = Stroke::new(1.5, ink);
-    let at = |x: f32, y: f32| o + Vec2::new(x, y);
-    // Points along a circle (degrees, clockwise on screen since y points down).
-    let arc = |c: Pos2, r: f32, from: f32, to: f32| -> Vec<Pos2> {
-        let steps = 20;
-        (0..=steps)
-            .map(|i| {
-                let a = (from + (to - from) * i as f32 / steps as f32).to_radians();
-                c + Vec2::new(a.cos(), a.sin()) * r
-            })
-            .collect()
+    p.layout_no_wrap(text.to_owned(), FontId::new(size, family), color)
+}
+
+pub fn text_width(p: &Painter, text: &str, size: f32, weight: Weight) -> f32 {
+    galley(p, text, size, weight, WHITE).size().x
+}
+
+/// One line of text with its baseline at `y` (on a whole pixel). Returns the space it took.
+pub fn text_at(
+    p: &Painter,
+    (x, y): (f32, f32),
+    align: egui::Align,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    color: Color32,
+) -> egui::Rangef {
+    let galley = galley(p, text, size, weight, color);
+    let width = galley.size().x;
+    let left = match align {
+        egui::Align::Min => x,
+        egui::Align::Center => x - width / 2.0,
+        egui::Align::Max => x - width,
     };
-    match glyph {
-        RowGlyph::OtherWindows => {
-            block(1.0, 2.0, 7.0, 14.0, ink);
-            block(9.0, 2.0, 15.0, 11.0, ink);
+    let own = galley.rows.first().and_then(|r| Some(r.pos.y + r.glyphs.first()?.pos.y)).unwrap_or(0.0);
+    let scale = p.pixels_per_point();
+    p.galley(pos2(left, (y * scale).round() / scale - own), galley, color);
+    egui::Rangef::new(left, left + width)
+}
+
+/// One line of text, vertically centred on `y`.
+pub fn text(
+    p: &Painter,
+    (x, y): (f32, f32),
+    align: egui::Align,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    color: Color32,
+) -> egui::Rangef {
+    text_at(p, (x, baseline(y, size)), align, text, size, weight, color)
+}
+
+/// `text` cut to `width` with an ellipsis, if it has to be.
+pub fn fit(p: &Painter, text: &str, size: f32, width: f32) -> String {
+    if text_width(p, text, size, Regular) <= width {
+        return text.to_owned();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while chars.pop().is_some() {
+        let short = format!("{}…", chars.iter().collect::<String>().trim_end());
+        if text_width(p, &short, size, Regular) <= width {
+            return short;
         }
-        RowGlyph::Matching => {
-            block(1.0, 2.0, 15.0, 7.0, ink);
-            block(1.0, 9.0, 10.0, 14.0, ink);
+    }
+    String::new()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shapes
+// ---------------------------------------------------------------------------------------------
+
+/// Moves edges onto whole pixels, so flat shapes stay sharp at every scale.
+pub fn snap(p: &Painter, r: Rect) -> Rect {
+    let s = p.pixels_per_point();
+    let f = |v: f32| (v * s).round() / s;
+    Rect::from_min_max(pos2(f(r.min.x), f(r.min.y)), pos2(f(r.max.x), f(r.max.y)))
+}
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+
+pub fn fill(p: &Painter, r: Rect, radius: impl Into<CornerRadius>, color: Color32) {
+    p.rect_filled(snap(p, r), radius, color);
+}
+
+/// A soft shadow like CSS's `0 <down> <blur> <color>`.
+pub fn shadow(p: &Painter, r: Rect, radius: u8, down: f32, blur: f32, color: Color32) {
+    // A Gaussian of sigma blur / 2 is nearly a straight ramp of the same variance.
+    let shape = egui::epaint::RectShape::filled(r.translate(vec2(0.0, down)), radius, color);
+    p.add(shape.with_blur_width(blur * 1.73));
+}
+
+/// The white ring that shows where the keyboard is.
+pub fn focus_ring(p: &Painter, r: Rect, radius: u8, offset: f32) {
+    let radius = (radius as f32 + offset).max(2.0) as u8;
+    p.rect_stroke(snap(p, r.expand(offset)), radius, Stroke::new(2.0, WHITE), StrokeKind::Outside);
+}
+
+/// Paints `color` over what sticks out of `r`'s rounded corners (clipping is only rectangular).
+pub fn round_off(p: &Painter, r: Rect, radius: f32, color: Color32) {
+    const STEPS: u32 = 16;
+    let r = snap(p, r);
+    let half = 0.5 / p.pixels_per_point();
+    let mut mesh = Mesh::default();
+    for (corner, center, from) in [
+        (r.left_top(), r.left_top() + vec2(radius, radius), 180.0f32),
+        (r.right_top(), r.right_top() + vec2(-radius, radius), 270.0),
+        (r.right_bottom(), r.right_bottom() + vec2(-radius, -radius), 0.0),
+        (r.left_bottom(), r.left_bottom() + vec2(radius, -radius), 90.0),
+    ] {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(corner, color);
+        for i in 0..=STEPS {
+            let dir = Vec2::angled((from + 90.0 * i as f32 / STEPS as f32).to_radians());
+            mesh.colored_vertex(center + dir * (radius - half), Color32::TRANSPARENT);
+            mesh.colored_vertex(center + dir * (radius + half), color);
+            if i > 0 {
+                let v = base + 1 + 2 * i;
+                mesh.add_triangle(v - 2, v - 1, v);
+                mesh.add_triangle(v - 1, v, v + 1);
+                mesh.add_triangle(base, v - 1, v + 1);
+            }
         }
-        RowGlyph::Screen => {
-            block(1.0, 2.0, 15.0, 14.0, GLYPH_DIM);
-            block(1.0, 2.0, 9.0, 9.0, ink);
-        }
-        RowGlyph::Resize => {
-            block(1.0, 2.0, 8.0, 14.0, ink);
-            block(12.0, 2.0, 15.0, 14.0, GLYPH_DIM);
-            p.line_segment([at(9.0, 8.0), at(11.0, 8.0)], stroke);
-            p.line_segment([at(9.5, 6.0), at(11.0, 8.0)], stroke);
-            p.line_segment([at(9.5, 10.0), at(11.0, 8.0)], stroke);
-        }
-        RowGlyph::Hold => {
-            block(2.0, 2.0, 6.0, 4.5, ink);
-            block(10.0, 2.0, 14.0, 4.5, ink);
-            block(2.0, 5.5, 6.0, 14.0, ink);
-            block(10.0, 5.5, 14.0, 14.0, ink);
-            block(2.0, 10.5, 14.0, 14.0, ink);
-        }
-        RowGlyph::Flick => {
-            block(6.0, 3.0, 15.0, 5.0, ink);
-            block(2.0, 7.0, 15.0, 9.0, ink);
-            block(9.0, 11.0, 15.0, 13.0, ink);
-        }
-        RowGlyph::Key => {
-            let key = Rect::from_min_max(at(1.5, 2.5), at(14.5, 13.5));
-            p.rect_stroke(key, CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
-            p.line_segment([at(5.5, 9.0), at(8.0, 6.5)], stroke);
-            p.line_segment([at(8.0, 6.5), at(10.5, 9.0)], stroke);
-        }
-        RowGlyph::Startup => {
-            p.add(Shape::line(arc(at(8.0, 8.8), 5.6, -55.0, 235.0), stroke));
-            p.line_segment([at(8.0, 1.8), at(8.0, 7.6)], stroke);
-        }
-        RowGlyph::Tray => {
-            block(1.0, 10.0, 15.0, 14.0, GLYPH_DIM);
-            block(10.0, 11.0, 13.0, 13.0, ink);
-            block(5.0, 3.0, 11.0, 8.0, ink);
-        }
-        RowGlyph::Restore => {
-            let c = at(8.0, 8.0);
-            let pts = arc(c, 5.5, 40.0, 320.0);
-            let tip = *pts.last().unwrap();
-            p.add(Shape::line(pts, stroke));
-            p.line_segment([tip, tip + Vec2::new(-3.2, -0.6)], stroke);
-            p.line_segment([tip, tip + Vec2::new(0.6, -3.2)], stroke);
-        }
+    }
+    p.with_clip_rect(r.intersect(p.clip_rect())).add(Shape::mesh(mesh));
+}
+
+/// A line with round ends through `points`.
+pub fn round_line(p: &Painter, points: &[Pos2], width: f32, color: Color32) {
+    p.add(Shape::line(points.to_vec(), Stroke::new(width, color)));
+    for &c in [points.first(), points.last()].into_iter().flatten() {
+        p.circle_filled(c, width / 2.0, color);
     }
 }
 
-/// A whole-width clickable row (used for "reset to mac feel"): brightens on hover.
-pub fn action_row(ui: &mut Ui, height: f32, glyph: RowGlyph, text: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
-    let hovered = response.hovered();
-    let color = if hovered { TEXT } else { TEXT_2 };
-    let mut child =
-        ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    row_glyph(&mut child, glyph, color);
-    child.add_space(12.0);
-    child.label(RichText::new(text).color(color));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+/// `color` fading to nothing on both sides of `x`, across `r`.
+pub fn sheen(p: &Painter, r: Rect, x: f32, half_width: f32, color: Color32) {
+    let mut mesh = Mesh::default();
+    for (x, c) in [(x - half_width, Color32::TRANSPARENT), (x, color), (x + half_width, Color32::TRANSPARENT)] {
+        mesh.colored_vertex(pos2(x, r.top()), c);
+        mesh.colored_vertex(pos2(x, r.bottom()), c);
+    }
+    for i in [0, 2] {
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i + 1, i + 2, i + 3);
+    }
+    p.with_clip_rect(r.intersect(p.clip_rect())).add(Shape::mesh(mesh));
 }
 
-/// A button-sized pill that fills up as work progresses, with its label inverting over the fill.
-/// `progress = None` shows an indeterminate shimmer.
-pub fn progress_pill(ui: &mut Ui, height: f32, progress: Option<f32>, label: &str, time: f64) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-    let p = ui.painter();
-    let radius = CornerRadius::same(8);
-    p.rect(rect, radius, SURFACE_2, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
-    let font = FontId::new(14.0, semibold());
-    let fill_w = progress.map_or(0.0, |v| rect.width() * v.clamp(0.0, 1.0));
-    let fill = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-    if fill_w > 0.5 {
-        p.with_clip_rect(fill).rect_filled(rect, radius, ACCENT);
-    }
-    if progress.is_none() {
-        // Indeterminate: a soft highlight sweeping across.
-        let band = rect.width() * 0.35;
-        let x = rect.left() - band + ((time * 0.6).fract() as f32) * (rect.width() + band * 2.0);
-        let mut mesh = egui::Mesh::default();
-        for (sx, alpha) in [(x - band, 0u8), (x, 22u8), (x + band, 0u8)] {
-            let c = Color32::from_white_alpha(alpha);
-            mesh.colored_vertex(Pos2::new(sx, rect.top()), c);
-            mesh.colored_vertex(Pos2::new(sx, rect.bottom()), c);
-        }
-        for i in 0..2u32 {
-            let b = i * 2;
-            mesh.add_triangle(b, b + 1, b + 2);
-            mesh.add_triangle(b + 1, b + 2, b + 3);
-        }
-        p.with_clip_rect(rect.shrink(1.0)).add(Shape::mesh(mesh));
-    }
-    p.text(rect.center(), egui::Align2::CENTER_CENTER, label, font.clone(), TEXT);
-    if fill_w > 0.5 {
-        p.with_clip_rect(fill).text(rect.center(), egui::Align2::CENTER_CENTER, label, font, ON_ACCENT);
+/// A picture drawn pixel for pixel: redrawn, never scaled, when the display's scaling changes.
+#[derive(Default)]
+pub struct Sharp(HashMap<u32, egui::TextureHandle>);
+
+impl Sharp {
+    /// Draws `render(pixels)` at `size` points, centred on `c`.
+    pub fn show(&mut self, p: &Painter, c: Pos2, size: f32, tint: Color32, render: impl Fn(u32) -> Vec<u8>) {
+        let s = p.pixels_per_point();
+        let px = (size * s).round() as u32;
+        let texture = self.0.entry(px).or_insert_with(|| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([px as usize; 2], &render(px));
+            p.ctx().load_texture("sharp", image, egui::TextureOptions::NEAREST)
+        });
+        let min = ((c * s) - Vec2::splat(px as f32 / 2.0)).round() / s;
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        p.image(texture.id(), Rect::from_min_size(min, Vec2::splat(px as f32 / s)), uv, tint);
     }
 }
 
-/// The finished state of [`progress_pill`]: solid white with a check, "installed".
-pub fn done_pill(ui: &mut Ui, height: f32, label: &str, t: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(8), ACCENT);
-    let font = FontId::new(14.0, semibold());
-    let galley = p.layout_no_wrap(label.to_string(), font, ON_ACCENT);
-    let (check, gap) = (16.0, 8.0);
-    let total = check + gap + galley.size().x;
-    let left = rect.center().x - total / 2.0;
-    let c = Pos2::new(left + check / 2.0, rect.center().y);
-    draw_check(p, c, check / 2.0, t, ON_ACCENT, 1.8);
-    p.galley(Pos2::new(left + check + gap, rect.center().y - galley.size().y / 2.0), galley, ON_ACCENT);
-}
-
-/// A check mark that draws itself in as `t` goes 0 → 1, centered on `c` with half-size `s`.
-fn draw_check(p: &egui::Painter, c: Pos2, s: f32, t: f32, color: Color32, width: f32) {
-    let ease = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
-    let pts =
-        [c + Vec2::new(-0.62 * s, 0.02 * s), c + Vec2::new(-0.18 * s, 0.46 * s), c + Vec2::new(0.66 * s, -0.44 * s)];
-    let seg1 = (pts[1] - pts[0]).length();
-    let seg2 = (pts[2] - pts[1]).length();
-    let drawn = ease * (seg1 + seg2);
-    let stroke = Stroke::new(width, color);
-    if drawn <= seg1 {
-        p.line_segment([pts[0], pts[0] + (pts[1] - pts[0]) * (drawn / seg1)], stroke);
-    } else {
-        p.line_segment([pts[0], pts[1]], stroke);
-        p.line_segment([pts[1], pts[1] + (pts[2] - pts[1]) * ((drawn - seg1) / seg2)], stroke);
-    }
-}
-
-/// A soft glow behind the top of the window.
-pub fn top_glow(ui: &Ui) {
-    let full = ui.clip_rect();
-    let rect = Rect::from_min_size(full.min, Vec2::new(full.width(), 220.0));
-    let mut mesh = egui::Mesh::default();
-    let (top, bottom) = (Color32::from_gray(26), BG);
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 2, 3);
-    ui.painter().with_clip_rect(full).add(Shape::mesh(mesh));
-}
-
-/// The logo with a soft drop shadow.
-pub fn logo_with_shadow(ui: &mut Ui, tex: &egui::TextureHandle, size: f32) {
-    egui::Frame::new()
-        .corner_radius((size * 0.23) as u8)
-        .shadow(egui::Shadow { offset: [0, 6], blur: 22, spread: 0, color: Color32::from_black_alpha(160) })
-        .show(ui, |ui| logo(ui, tex, size));
-}
-
-pub fn logo(ui: &mut Ui, tex: &egui::TextureHandle, size: f32) {
-    ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), Vec2::splat(size))));
-}
-
-pub fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
-    let px = 128;
-    let image = egui::ColorImage::from_rgba_unmultiplied([px, px], &crate::icon::rgba(px as u32));
-    ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
-}
-
-/// iOS-style switch.
-pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
-    let size = Vec2::new(38.0, 22.0);
-    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    let t = ui.ctx().animate_bool_with_time(response.id, *on, 0.14);
-    let track = lerp_color(SURFACE_2, ACCENT, t);
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        CornerRadius::same(11),
-        track,
-        Stroke::new(1.0, lerp_color(BORDER_STRONG, ACCENT, t)),
-        egui::StrokeKind::Inside,
-    );
-    let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
-    painter.circle_filled(Pos2::new(x, rect.center().y), 8.0, lerp_color(TEXT_2, ON_ACCENT, t));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+    Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+pub fn centered(p: &Painter, r: Rect, label: &str, color: Color32) {
+    text(p, (r.center().x, r.center().y), egui::Align::Center, label, 14.0, Semibold, color);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Motion
+// ---------------------------------------------------------------------------------------------
+
+/// CSS's `cubic-bezier(x1, y1, x2, y2)`.
+#[derive(Clone, Copy)]
+pub struct Curve(f32, f32, f32, f32);
+
+/// Fast, then soft.
+pub const SOFT_LANDING: Curve = Curve(0.22, 1.0, 0.36, 1.0);
+/// CSS's default, for colours.
+pub const EASE: Curve = Curve(0.25, 0.1, 0.25, 1.0);
+/// Fast, then soft: `1 - (1 - t)^3`.
+pub const OUT: Curve = Curve(1.0 / 3.0, 1.0, 2.0 / 3.0, 1.0);
+/// CSS's ease-in-out.
+pub const EASE_IN_OUT: Curve = Curve(0.42, 0.0, 0.58, 1.0);
+/// Soft at both ends.
+pub const IN_OUT: Curve = Curve(0.65, 0.0, 0.35, 1.0);
+
+impl Curve {
+    pub fn at(self, x: f32) -> f32 {
+        if x <= 0.0 || x >= 1.0 {
+            return x.clamp(0.0, 1.0);
+        }
+        let axis = |a: f32, b: f32, t: f32| 3.0 * a * t * (1.0 - t).powi(2) + 3.0 * b * t * t * (1.0 - t) + t.powi(3);
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..20 {
+            let mid = (lo + hi) / 2.0;
+            if axis(self.0, self.2, mid) < x { lo = mid } else { hi = mid }
+        }
+        axis(self.1, self.3, (lo + hi) / 2.0)
+    }
+}
+
+/// A value that travels. Times are in milliseconds.
+#[derive(Clone, Copy)]
+pub struct Glide {
+    from: f32,
+    pub to: f32,
+    start: f64,
+    length: f32,
+    curve: Curve,
+}
+
+impl Glide {
+    pub fn still(v: f32) -> Self {
+        Self { from: v, to: v, start: 0.0, length: 0.0, curve: OUT }
+    }
+
+    pub fn go(&mut self, to: f32, now: f64, length: f32, curve: Curve) {
+        if to != self.to {
+            *self = Self { from: self.at(now), to, start: now, length, curve };
+        }
+    }
+
+    pub fn at(&self, now: f64) -> f32 {
+        if self.done(now) {
+            return self.to;
+        }
+        let t = ((now - self.start) as f32 / self.length).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * self.curve.at(t)
+    }
+
+    pub fn done(&self, now: f64) -> bool {
+        self.length <= 0.0 || now - self.start >= self.length as f64
+    }
+}
+
+/// The window's clock, and every small fade in it.
+#[derive(Default)]
+pub struct Motion {
+    /// Milliseconds.
+    pub now: f64,
+    /// Windows' "animation effects" are off: everything arrives at once.
+    pub still: bool,
+    /// Something is on its way, so another frame is needed.
+    pub moving: bool,
+    fades: HashMap<(&'static str, u32), Glide>,
+}
+
+impl Motion {
+    pub fn begin(&mut self, now: f64, still: bool) {
+        (self.now, self.still, self.moving) = (now, still, false);
+    }
+
+    pub fn read(&mut self, g: &Glide) -> f32 {
+        self.moving |= !g.done(self.now);
+        g.at(self.now)
+    }
+
+    pub fn send(&self, g: &mut Glide, to: f32, length: f32, curve: Curve) {
+        g.go(to, self.now, if self.still { 0.0 } else { length }, curve);
+    }
+
+    /// 0 → 1 as `on` becomes true, and back. The first look at a value doesn't animate.
+    pub fn fade(&mut self, key: (&'static str, u32), on: bool, length: f32, curve: Curve) -> f32 {
+        let to = on as u8 as f32;
+        let mut g = *self.fades.entry(key).or_insert(Glide::still(to));
+        self.send(&mut g, to, length, curve);
+        self.fades.insert(key, g);
+        self.read(&g)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curves_match_their_formulas() {
+        for i in 0..=10 {
+            let t = i as f32 / 10.0;
+            assert!((OUT.at(t) - (1.0 - (1.0 - t).powi(3))).abs() < 0.002, "{t}");
+        }
+        assert_eq!((EASE.at(0.0), EASE.at(1.0)), (0.0, 1.0));
+        assert!((EASE.at(0.5) - 0.8024).abs() < 0.002);
+    }
+
+    #[test]
+    fn a_glide_redirected_midway_continues_from_where_it_is() {
+        let mut g = Glide::still(0.0);
+        g.go(100.0, 0.0, 100.0, OUT);
+        let mid = g.at(40.0);
+        g.go(0.0, 40.0, 100.0, OUT);
+        assert_eq!(g.at(40.0), mid);
+        assert_eq!(g.at(140.0), 0.0);
+    }
 }

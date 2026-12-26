@@ -67,8 +67,9 @@ usual.
 ## Make it yours
 
 Open **allineo** from the Start menu (or click its tray icon) to choose what windows stop at and how
-firmly they hold. Changes save by themselves, and **reset to mac feel** puts everything back to the
-macOS defaults.
+firmly they hold. Point at a setting and the small desktop at the top shows what it does, or drag its
+two windows yourself to feel it. Changes save by themselves, and **reset to Mac feel** puts everything
+back to the macOS defaults.
 
 <p align="center">
   <img src="docs/images/settings.png" width="400" alt="The allineo settings window">

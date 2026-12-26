@@ -23,7 +23,7 @@ use crate::config::Config;
 use crate::hooklib::HookLib;
 use crate::paths::ID;
 use crate::sharedmem::SharedMemory;
-use crate::win::{WM_AGENT_QUIT, WM_AGENT_RELOAD, wide};
+use crate::win::{Signal, WM_AGENT_QUIT, WM_AGENT_RELOAD, tell_settings, wide};
 use crate::{snapshot, tray};
 
 /// Debug builds append a trace to %TEMP%\allineo\agent.log; compiled out of release builds.
@@ -116,6 +116,7 @@ pub fn run() -> Result<(), String> {
         unsafe { DestroyWindow(a.hwnd) };
     });
     AGENT.with(|cell| cell.borrow_mut().take());
+    crate::menu::finish();
     log!("agent stopped");
     Ok(())
 }
@@ -127,19 +128,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 Some(tray::Click::Primary) => open_settings(),
                 Some(tray::Click::Menu) => {
                     let paused = with_agent(|a| !a.cfg.enabled).unwrap_or(false);
-                    match tray::menu(hwnd, paused) {
-                        Some(tray::Choice::Settings) => open_settings(),
-                        Some(tray::Choice::TogglePause) => {
-                            with_agent(|a| {
-                                a.cfg.enabled = !a.cfg.enabled;
-                                let _ = a.cfg.save();
-                                a.apply();
-                            });
-                        }
-                        Some(tray::Choice::Quit) => unsafe { PostQuitMessage(0) },
-                        None => {}
-                    }
+                    tray::menu(hwnd, paused, wparam);
                 }
+                None => {}
+            }
+            0
+        }
+        tray::WM_CHOSEN => {
+            match tray::chosen(wparam) {
+                Some(tray::Choice::Settings) => open_settings(),
+                Some(tray::Choice::TogglePause) => {
+                    with_agent(|a| {
+                        a.cfg.enabled = !a.cfg.enabled;
+                        let _ = a.cfg.save();
+                        a.apply();
+                    });
+                    tell_settings(Signal::Changed);
+                }
+                Some(tray::Choice::Quit) => unsafe { PostQuitMessage(0) },
                 None => {}
             }
             0

@@ -351,6 +351,25 @@ const ALIGN_HOLD: f64 = 2.0 / 3.0;
 /// usual, easing to the normal resistance by 1.5× that speed.
 const SOLID_RATIO: f64 = 10.0;
 
+/// A line the window is stopped at right now, for drawing it. See [`Session::held`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// The side of the window that touches the line (an [`edges`] bit).
+    pub side: u8,
+    /// Where the line is, and the stretch of it that belongs to the neighbour (or the screen).
+    pub pos: i32,
+    pub lo: i32,
+    pub hi: i32,
+    /// Direction of travel when it was hit (+1 / -1).
+    pub dir: i32,
+    /// Lined up with a neighbour rather than stopped against something.
+    pub aligned: bool,
+    /// How far the pointer has pushed past the line, and how far it has to for the window to let
+    /// go at the current speed.
+    pub pushed: i32,
+    pub limit: i32,
+}
+
 /// Snapping state for one drag (one move or one resize of one window).
 #[derive(Debug)]
 pub struct Session {
@@ -378,6 +397,27 @@ impl Session {
 
     pub fn from_snapshot(s: &Snapshot) -> Self {
         Self::new(s.windows(), s.monitors(), s.config)
+    }
+
+    /// What the window is being held at. Only looks: the settings window draws it.
+    pub fn held(&self) -> impl Iterator<Item = Held> + '_ {
+        let (vx, vy, _) = self.speed.value;
+        [&self.x, &self.y].into_iter().chain(&self.sides).filter_map(move |d| {
+            let lock = d.lock?;
+            let Key { side, index } = lock.key;
+            let line = self.lines.by_side[side as usize][index as usize];
+            let hold = self.hold(if matches!(side, Side::Left | Side::Right) { vx } else { vy });
+            Some(Held {
+                side: side.mask(),
+                pos: line.pos,
+                lo: line.lo,
+                hi: line.hi,
+                dir: lock.dir,
+                aligned: !lock.wall,
+                pushed: (d.prev? - lock.target) * lock.dir - lock.overshoot,
+                limit: if lock.wall { hold.wall } else { hold.align },
+            })
+        })
     }
 
     /// Updates the pointer speed; returns (too fast to catch anything new, hold for lines across

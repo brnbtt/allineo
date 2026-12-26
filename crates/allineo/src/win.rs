@@ -2,23 +2,36 @@
 
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::menu::{self, LINE};
+use crate::paths::{APP, ID};
 use allineo_core::Rect;
+use eframe::egui;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
+use windows_sys::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetWindowTextW, GetWindowThreadProcessId, IDYES, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONQUESTION, MB_YESNO, MessageBoxW, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_APP,
+    EnumWindows, FindWindowW, GetForegroundWindow, GetPropW, GetWindowThreadProcessId, HTCAPTION, ICON_BIG, ICON_SMALL,
+    IMAGE_ICON, LR_SHARED, LoadImageW, MB_ICONERROR, MessageBoxW, PostMessageW, RemovePropW, SC_MOVE,
+    SPI_GETCLIENTAREAANIMATION, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetPropW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP, WM_CLOSE,
+    WM_DPICHANGED, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCRBUTTONUP, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SYSCOMMAND,
 };
 use windows_sys::core::BOOL;
-
-use crate::paths::{APP, ID};
 
 /// Window class of the agent's hidden window (also its tray icon's owner).
 pub fn agent_class() -> String {
@@ -28,6 +41,8 @@ pub fn agent_class() -> String {
 pub const WM_AGENT_RELOAD: u32 = WM_APP + 10;
 /// Exit (uninstall, update).
 pub const WM_AGENT_QUIT: u32 = WM_APP + 11;
+const WM_SETTINGS_CHANGED: u32 = WM_APP + 20;
+const WM_SETTINGS_UNINSTALL: u32 = WM_APP + 21;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -47,16 +62,6 @@ pub fn error_box(text: &str) {
     }
 }
 
-pub fn info_box(text: &str) {
-    unsafe {
-        MessageBoxW(null_mut(), wide(text).as_ptr(), wide(APP).as_ptr(), MB_ICONINFORMATION);
-    }
-}
-
-pub fn confirm(text: &str) -> bool {
-    unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide(APP).as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
-}
-
 /// Opts out of legacy injection (global window hooks, AppInit DLLs). Overlays like RivaTuner /
 /// MSI Afterburner use these to draw FPS counters into anything that renders with the GPU,
 /// which is wrong for a small utility window. Must run before any window is created.
@@ -72,24 +77,173 @@ pub fn block_overlay_injection() {
     }
 }
 
-/// Blends the native title bar into the window: dark caption in our background color,
-/// a hairline border and rounded corners (Windows 11; ignored on older versions).
-pub fn style_title_bar(hwnd: *mut core::ffi::c_void, caption: u8, border: u8, text: u8) {
-    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+/// Whether Windows' "animation effects" are on.
+pub fn animations() -> bool {
+    let mut on: BOOL = 1;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut BOOL as *mut _, 0) };
+    on != 0
+}
+
+/// How long the small clock stays right.
+pub fn until_next_minute() -> Duration {
+    let mut now = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut now) };
+    Duration::from_millis(60_050 - (now.wSecond as u64 * 1000 + now.wMilliseconds as u64).min(60_000))
+}
+
+/// The time of day the way the user's taskbar writes it, without seconds.
+pub fn clock() -> String {
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetTimeFormatEx(null(), TIME_NOSECONDS, null(), null(), buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize])
+}
+
+// ---------------------------------------------------------------------------------------------
+// The settings window's frame
+// ---------------------------------------------------------------------------------------------
+
+/// The settings window draws its own top bar. Windows keeps doing the rest: shadow, soft corners,
+/// opening and closing animations, moving.
+pub fn dress(hwnd: HWND, outline: u8) {
     const DARK_MODE: u32 = 20;
     const CORNERS: u32 = 33;
     const BORDER_COLOR: u32 = 34;
-    const CAPTION_COLOR: u32 = 35;
-    const TEXT_COLOR: u32 = 36;
-    let rgb = |g: u8| g as u32 | (g as u32) << 8 | (g as u32) << 16;
     let set = |attr: u32, value: u32| unsafe {
         DwmSetWindowAttribute(hwnd, attr, &value as *const u32 as *const _, 4);
     };
     set(DARK_MODE, 1);
     set(CORNERS, 2);
-    set(BORDER_COLOR, rgb(border));
-    set(CAPTION_COLOR, rgb(caption));
-    set(TEXT_COLOR, rgb(text));
+    set(BORDER_COLOR, outline as u32 * 0x01_01_01);
+    unsafe {
+        SetPropW(hwnd, wide(&settings_mark()).as_ptr(), 1 as HANDLE);
+        SetWindowSubclass(hwnd, Some(settings_proc), 1, 0);
+        let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | keep);
+    }
+    set_icons(hwnd);
+}
+
+/// Gives the taskbar and Alt+Tab the icon in exactly the size they show, straight from the exe.
+fn set_icons(hwnd: HWND) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        for (kind, points) in [(ICON_SMALL, 16), (ICON_BIG, 24)] {
+            let px = (points * dpi as i32 + 48) / 96;
+            let icon = LoadImageW(GetModuleHandleW(null()), 1usize as *const u16, IMAGE_ICON, px, px, LR_SHARED);
+            SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+        }
+    }
+}
+
+unsafe extern "system" fn settings_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        // The whole window is ours to draw, up to the very edge.
+        WM_NCCALCSIZE if wparam != 0 => return 0,
+        // The top bar is a title bar: Windows moves the window by it (so allineo catches it too).
+        WM_NCHITTEST if on_handle(hwnd, lparam) => return HTCAPTION as LRESULT,
+        WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM => {
+            window_menu(hwnd, lparam);
+            return 0;
+        }
+        WM_SETTINGS_CHANGED => signal(Signal::Changed),
+        WM_SETTINGS_UNINSTALL => signal(Signal::Uninstall),
+        WM_SETTINGCHANGE => signal(Signal::Look),
+        WM_NCDESTROY => unsafe {
+            RemovePropW(hwnd, wide(&settings_mark()).as_ptr());
+        },
+        _ => {}
+    }
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    if msg == WM_DPICHANGED {
+        set_icons(hwnd);
+    }
+    result
+}
+
+/// The part of the window you can move it by, in pixels: (left, top, right, bottom), and the holes in it.
+type Handle = ([i32; 4], Vec<[i32; 4]>);
+static HANDLE_AREA: Mutex<Handle> = Mutex::new(([0; 4], Vec::new()));
+
+pub fn set_handle(bar: egui::Rect, except: &[egui::Rect], scale: f32) {
+    let px = |r: &egui::Rect| [r.left(), r.top(), r.right(), r.bottom()].map(|v| (v * scale).round() as i32);
+    *HANDLE_AREA.lock().unwrap() = (px(&bar), except.iter().map(px).collect());
+}
+
+fn on_handle(hwnd: HWND, at: LPARAM) -> bool {
+    let mut p = POINT { x: at as i16 as i32, y: (at >> 16) as i16 as i32 };
+    unsafe { ScreenToClient(hwnd, &mut p) };
+    let inside = |r: &[i32; 4]| (r[0]..r[2]).contains(&p.x) && (r[1]..r[3]).contains(&p.y);
+    let handle = HANDLE_AREA.lock().unwrap();
+    inside(&handle.0) && !handle.1.iter().any(inside)
+}
+
+/// Right click on the top bar, in the same style as the tray menu.
+fn window_menu(hwnd: HWND, at: LPARAM) {
+    let hwnd = hwnd as usize;
+    let at = (at as i16 as i32, (at >> 16) as i16 as i32);
+    menu::open(at, &["move", LINE, "close"], move |row| {
+        let hwnd = hwnd as HWND;
+        if row != 0 {
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            return;
+        }
+        // Moving stops at once if the window only comes to the front after it started.
+        let hwnd = hwnd as usize;
+        std::thread::spawn(move || {
+            let hwnd = hwnd as HWND;
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(20));
+                if unsafe { GetForegroundWindow() } == hwnd {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            unsafe { PostMessageW(hwnd, WM_SYSCOMMAND, SC_MOVE as WPARAM, 0) };
+        });
+    });
+}
+
+/// What others tell the open settings window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Signal {
+    /// Paused or resumed from the tray.
+    Changed,
+    /// Uninstall was pressed in Windows Settings.
+    Uninstall,
+    /// Something in Windows' own settings, maybe its animations.
+    Look,
+}
+
+type Listener = Box<dyn Fn(Signal) + Send + Sync>;
+static LISTENER: OnceLock<Listener> = OnceLock::new();
+
+pub fn listen(f: impl Fn(Signal) + Send + Sync + 'static) {
+    let _ = LISTENER.set(Box::new(f));
+}
+
+fn signal(s: Signal) {
+    if let Some(f) = LISTENER.get() {
+        f(s);
+    }
+}
+
+/// Tells the settings window, if one is open.
+pub fn tell_settings(s: Signal) {
+    let msg = match s {
+        Signal::Changed => WM_SETTINGS_CHANGED,
+        Signal::Uninstall => WM_SETTINGS_UNINSTALL,
+        Signal::Look => return,
+    };
+    if let Some(hwnd) = settings_window() {
+        unsafe { PostMessageW(hwnd, msg, 0, 0) };
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -178,36 +332,35 @@ impl Drop for SingleSettings {
     }
 }
 
-/// Brings the already open settings window to the front.
-pub fn focus_settings() {
+/// The mark on the settings window that others find it by.
+fn settings_mark() -> String {
+    format!("{ID}.settings")
+}
+
+fn settings_window() -> Option<HWND> {
     unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> BOOL {
-        let mut title = [0u16; 32];
-        let n = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) }.max(0) as usize;
-        if String::from_utf16_lossy(&title[..n]) == ID && owned_by_us(hwnd) {
-            unsafe { *(found as *mut HWND) = hwnd };
-            return 0;
+        unsafe {
+            if GetPropW(hwnd, wide(&settings_mark()).as_ptr()).is_null() {
+                return 1;
+            }
+            *(found as *mut HWND) = hwnd;
         }
-        1
+        0
     }
     let mut found: HWND = null_mut();
-    unsafe {
-        EnumWindows(Some(each), &mut found as *mut HWND as LPARAM);
-        if !found.is_null() {
-            ShowWindow(found, SW_RESTORE);
-            SetForegroundWindow(found);
+    unsafe { EnumWindows(Some(each), &mut found as *mut HWND as LPARAM) };
+    (!found.is_null()).then_some(found)
+}
+
+/// Brings the already open settings window to the front.
+pub fn focus_settings() {
+    if let Some(hwnd) = settings_window() {
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
         }
     }
 }
-
-/// Whether `hwnd` belongs to a process running an exe with our name.
-fn owned_by_us(hwnd: HWND) -> bool {
-    let name = |p: PathBuf| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    let ours = std::env::current_exe().ok().and_then(name);
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    ours.is_some() && process_path(pid).and_then(name) == ours
-}
-
 /// The exe process `pid` runs.
 pub fn process_path(pid: u32) -> Option<PathBuf> {
     unsafe {

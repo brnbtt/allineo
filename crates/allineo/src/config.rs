@@ -5,7 +5,7 @@ use crate::paths;
 
 /// User settings, stored as `config.json` in the install folder. Distances are in pixels at 100%
 /// display scaling and are scaled to each monitor.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(default)]
 pub struct Config {
     /// Master switch (also toggled from the tray).
@@ -30,7 +30,7 @@ pub struct Config {
     pub defaults: u32,
 }
 
-/// What the − / + buttons step through for "hold".
+/// The stops of the "how firmly they hold" slider.
 pub const HOLD_STEPS: [u32; 10] = [6, 8, 12, 16, 20, 26, 32, 40, 50, 60];
 
 /// Bumped whenever the built-in feel changes. 1: hold 20, reach 8 (v0.1.0). 2: hold 12, reach 6,
@@ -122,13 +122,9 @@ impl Config {
         };
     }
 
-    pub fn hold_down(&mut self) {
-        self.hold = HOLD_STEPS.iter().rev().copied().find(|&s| s < self.hold).unwrap_or(HOLD_STEPS[0]);
-        self.reach = self.reach.min(self.hold - 1);
-    }
-
-    pub fn hold_up(&mut self) {
-        self.hold = HOLD_STEPS.iter().copied().find(|&s| s > self.hold).unwrap_or(self.hold);
+    pub fn set_hold(&mut self, hold: u32) {
+        self.hold = hold;
+        self.reach = self.reach.min(hold - 1);
     }
 }
 
@@ -167,14 +163,10 @@ mod tests {
     }
 
     #[test]
-    fn hold_steps() {
-        let mut c = Config::default();
-        c.hold_up();
-        assert_eq!(c.hold, 16);
-        c.hold = 6;
-        c.hold_down();
-        assert_eq!(c.hold, 6);
-        assert!(c.reach < c.hold);
+    fn reach_stays_below_hold() {
+        let mut c = Config { reach: 8, ..Config::default() };
+        c.set_hold(HOLD_STEPS[0]);
+        assert_eq!((c.hold, c.reach), (6, 5));
     }
 
     #[test]

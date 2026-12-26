@@ -63,20 +63,21 @@ const WINDOWS: [Window; 2] = [
 /// Height of the title bar, in units of the icon size.
 const TITLE: f32 = 0.07;
 
-fn blocks(size: u32) -> Vec<(f32, f32, f32, f32)> {
+/// The two windows at `size`, `zoom` times as big around the middle.
+fn blocks(size: u32, zoom: f32) -> Vec<(f32, f32, f32, f32)> {
     let s = size as f32;
-    let px = |v: f32| (v * s).round();
+    let px = |v: f32| (((v - 0.5) * zoom + 0.5) * s).round();
     let mut out = Vec::new();
     let mut prev_right = f32::MIN;
     for ((x0, x1), (top, body, bottom)) in WINDOWS {
         // Keep at least a 1 px seam between the two windows at small sizes.
         let (x0, x1) = (px(x0).max(prev_right + 1.0), px(x1));
         prev_right = x1;
-        if size < 28 {
+        if s * zoom < 28.0 {
             // Too small for a separate title bar: one block per window.
             out.push((x0, px(top), x1, px(bottom)));
         } else {
-            let title_bottom = px(top) + px(TITLE).max(2.0);
+            let title_bottom = px(top) + (TITLE * zoom * s).round().max(2.0);
             out.push((x0, px(top), x1, title_bottom));
             out.push((x0, px(body).max(title_bottom + 1.0), x1, px(bottom)));
         }
@@ -88,7 +89,7 @@ fn render(size: u32, ink: f32) -> Vec<u8> {
     let s = size as f32;
     let tile_r = s * 0.23;
     let block_r = if size >= 32 { s * 0.022 } else { 0.0 };
-    let blocks = blocks(size);
+    let blocks = blocks(size, 1.0);
     raster(size, |x, y| {
         let tile = rect_sdf(x, y, (0.0, 0.0, s, s), tile_r);
         if tile > 0.0 {
@@ -106,6 +107,14 @@ fn render(size: u32, ink: f32) -> Vec<u8> {
     })
 }
 
+/// The icon's two windows by themselves, filling `size`: for the app's own window, where the dark
+/// tile would only be a smudge on a dark bar.
+pub fn mark_rgba(size: u32) -> Vec<u8> {
+    let blocks = blocks(size, 1.5);
+    let radius = if size >= 22 { size as f32 * 0.033 } else { 0.0 };
+    raster(size, |x, y| (0.97, blocks.iter().any(|&b| rect_sdf(x, y, b, radius) <= 0.0) as u8 as f32))
+}
+
 /// Straight-alpha RGBA pixels of the app icon.
 pub fn rgba(size: u32) -> Vec<u8> {
     render(size, 0.97)
@@ -116,13 +125,18 @@ pub fn paused_rgba(size: u32) -> Vec<u8> {
     render(size, 0.48)
 }
 
+/// Every size Windows asks for between 100% and 300% scaling: 16, 24, 32 and 48 points. Without the
+/// exact one it shrinks a bigger picture, which smears it.
+const SIZES: [u32; 19] = [16, 20, 24, 28, 30, 32, 36, 40, 42, 48, 54, 56, 60, 64, 72, 80, 84, 96, 256];
+
 /// A multi-size .ico of the app icon, for Explorer, Apps & Features and the exe itself.
 pub fn ico_bytes() -> Vec<u8> {
-    ico(&[16, 20, 24, 32, 40, 48, 64, 256], rgba)
+    ico(&SIZES, rgba)
 }
 
+/// The same for the tray while paused, which only comes small.
 pub fn paused_ico_bytes() -> Vec<u8> {
-    ico(&[16, 20, 24, 32, 40, 48, 64], paused_rgba)
+    ico(&SIZES[..10], paused_rgba)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -132,7 +146,7 @@ pub fn paused_ico_bytes() -> Vec<u8> {
 fn ico(sizes: &[u32], render: impl Fn(u32) -> Vec<u8>) -> Vec<u8> {
     // Large frames are stored as PNG (supported since Vista), small ones as BMP for compatibility.
     let images: Vec<Vec<u8>> =
-        sizes.iter().map(|&s| if s >= 128 { png(s, &render(s)) } else { bmp_entry(s, &render(s)) }).collect();
+        sizes.iter().map(|&s| if s >= 128 { png(s, s, &render(s)) } else { bmp_entry(s, &render(s)) }).collect();
     let mut out = Vec::new();
     out.extend_from_slice(&[0, 0, 1, 0]);
     out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
@@ -173,15 +187,15 @@ fn bmp_entry(size: u32, px: &[u8]) -> Vec<u8> {
 }
 
 /// Minimal RGBA PNG encoder.
-fn png(size: u32, px: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(px.len() + size as usize);
-    for row in px.chunks(size as usize * 4) {
+pub fn png(width: u32, height: u32, px: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(px.len() + height as usize);
+    for row in px.chunks(width as usize * 4) {
         raw.push(0); // filter: none
         raw.extend_from_slice(row);
     }
     let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&size.to_be_bytes());
-    ihdr.extend_from_slice(&size.to_be_bytes());
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     for (kind, data) in
@@ -210,7 +224,7 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// A PNG of the app icon (for the README).
 pub fn png_bytes(size: u32) -> Vec<u8> {
-    png(size, &rgba(size))
+    png(size, size, &rgba(size))
 }
 
 #[cfg(test)]
@@ -223,6 +237,18 @@ mod tests {
             let px = rgba(s);
             assert_eq!(px.len(), (s * s * 4) as usize);
             assert!(px.chunks(4).any(|p| p[0] > 200 && p[3] == 255), "no white blocks at {s}px");
+        }
+    }
+
+    #[test]
+    fn every_size_is_sharp() {
+        // Away from the tile's and the windows' round corners, a row across both windows has only
+        // full ink and tile: nothing in between.
+        for s in SIZES {
+            let px = rgba(s);
+            let row = (s as f32 * 0.5) as u32;
+            let smeared = (s / 8..s - s / 8).filter(|x| (70..215).contains(&px[((row * s + x) * 4) as usize])).count();
+            assert_eq!(smeared, 0, "smeared at {s}px");
         }
     }
 
@@ -247,7 +273,7 @@ mod tests {
                         out.extend_from_slice(&px[i..i + 4]);
                     }
                 }
-                std::fs::write(dir.join(format!("{name}-{s}.png")), png(big, &out)).unwrap();
+                std::fs::write(dir.join(format!("{name}-{s}.png")), png(big, big, &out)).unwrap();
             }
         }
     }

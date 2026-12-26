@@ -3,6 +3,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 
@@ -22,27 +23,43 @@ pub fn is_installed() -> bool {
         && paths::installed_exe().is_file()
 }
 
+/// What to tell people when a step fails: one sentence that fits the window, with what to do next.
+fn sentence(e: &io::Error) -> String {
+    let in_use = e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32);
+    let next = match e.kind() {
+        // Almost always: the installed exe is still running.
+        _ if in_use => "If allineo is open, quit it and try again",
+        io::ErrorKind::PermissionDenied => "If allineo is open, quit it and try again",
+        io::ErrorKind::StorageFull => "The disk is full, make some room and try again",
+        _ => "Restart Windows and try again",
+    };
+    format!("couldn’t install. {next}")
+}
+
 /// Copies the running exe into the install folder, registers everything and starts the magnet.
 pub fn install(cfg: &Config) -> Result<(), String> {
-    let dir = paths::install_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
+    try_install(cfg).map_err(|e| sentence(&e))
+}
+
+fn try_install(cfg: &Config) -> io::Result<()> {
+    std::fs::create_dir_all(paths::install_dir())?;
     let target = paths::installed_exe();
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let current = std::env::current_exe()?;
     if !paths::same_path(&current, &target) {
         // The installed copy can't be replaced while it runs.
         win::stop_agent();
-        std::fs::copy(&current, &target).map_err(|e| format!("Couldn't copy {APP} to {}: {e}", target.display()))?;
+        std::fs::copy(&current, &target)?;
     }
     let _ = std::fs::write(paths::icon_file(), icon::ico_bytes());
-    cfg.save().map_err(|e| format!("Couldn't save settings: {e}"))?;
-    register_uninstaller(&target).map_err(|e| format!("Couldn't register the uninstaller: {e}"))?;
-    set_autostart(cfg.start_with_windows).map_err(|e| format!("Couldn't set up start with Windows: {e}"))?;
+    cfg.save()?;
+    register_uninstaller(&target)?;
+    set_autostart(cfg.start_with_windows)?;
     create_shortcut(&target);
     if cfg.enabled || cfg.tray_icon {
         if win::agent_running() {
             win::reload_agent();
         } else {
-            win::start_agent(&target).map_err(|e| format!("Couldn't start {APP}: {e}"))?;
+            win::start_agent(&target)?;
         }
     }
     Ok(())
@@ -96,8 +113,8 @@ fn register_uninstaller(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Stops the magnet, removes registry entries and deletes the install folder (after we exit, if
-/// we're running from it).
+/// Stops the magnet and removes everything, except the exe while it is running us: that goes last,
+/// with [`delete_folder`].
 pub fn uninstall() {
     win::stop_agent();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -106,7 +123,13 @@ pub fn uninstall() {
     let _ = std::fs::remove_file(paths::start_menu_shortcut());
     // Copies of the hook still loaded by running apps stay until they exit; Windows cleans %TEMP%.
     let _ = std::fs::remove_dir_all(paths::hook_dir());
+    for file in std::fs::read_dir(paths::install_dir()).into_iter().flatten().flatten() {
+        let _ = std::fs::remove_file(file.path());
+    }
+}
 
+/// The very last step of uninstalling, right before we exit.
+pub fn delete_folder() {
     let dir = paths::install_dir();
     if paths::running_from_install_dir() {
         // Our exe is locked while we run, so retry the delete for a while after we exit.

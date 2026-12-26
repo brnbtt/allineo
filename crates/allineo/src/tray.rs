@@ -3,7 +3,7 @@
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Shell::{
@@ -11,16 +11,17 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, GetCursorPos, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
-    LoadImageW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
-    SM_CYSMICON, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU, WM_NULL,
-    WNDCLASSW, WNDPROC,
+    CreateWindowExW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, WM_APP, WM_CONTEXTMENU, WNDCLASSW, WNDPROC,
 };
 
+use crate::menu::{self, LINE};
 use crate::paths::APP;
 use crate::win::{agent_class, wide};
 
-pub const WM_TRAY: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+pub const WM_TRAY: u32 = WM_APP + 1;
+/// Something was chosen from the tray menu.
+pub const WM_CHOSEN: u32 = WM_APP + 2;
 const ICON_ID: u32 = 1;
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -132,30 +133,19 @@ pub enum Choice {
     Quit,
 }
 
-pub fn menu(hwnd: HWND, paused: bool) -> Option<Choice> {
-    const SETTINGS: usize = 1;
-    const PAUSE: usize = 2;
-    const QUIT: usize = 3;
-    // SAFETY: a menu we create and destroy here.
-    unsafe {
-        let menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, SETTINGS, wide("settings…").as_ptr());
-        AppendMenuW(menu, MF_STRING, PAUSE, wide(if paused { "resume" } else { "pause" }).as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, QUIT, wide(&format!("quit {APP}")).as_ptr());
+/// Opens the menu where a `WM_TRAY` callback says (its wParam). The choice comes as a `WM_CHOSEN` message.
+pub fn menu(hwnd: HWND, paused: bool, wparam: WPARAM) {
+    let rows: &[&str] =
+        if paused { &["settings", "resume", LINE, "quit"] } else { &["settings", "pause", LINE, "quit"] };
+    let at = (wparam as i16 as i32, (wparam >> 16) as i16 as i32);
+    let hwnd = hwnd as usize;
+    menu::open(at, rows, move |row| {
+        // SAFETY: a plain message; nothing happens if the window is gone.
+        unsafe { PostMessageW(hwnd as HWND, WM_CHOSEN, row, 0) };
+    });
+}
 
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        // Required so the menu closes when clicking elsewhere.
-        SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, null());
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(menu);
-        match cmd as usize {
-            SETTINGS => Some(Choice::Settings),
-            PAUSE => Some(Choice::TogglePause),
-            QUIT => Some(Choice::Quit),
-            _ => None,
-        }
-    }
+/// Decodes a `WM_CHOSEN` message.
+pub fn chosen(wparam: WPARAM) -> Option<Choice> {
+    [Some(Choice::Settings), Some(Choice::TogglePause), None, Some(Choice::Quit)].into_iter().nth(wparam)?
 }

@@ -88,6 +88,13 @@ impl Player {
     }
 }
 
+/// Recordings show where the pointer is; pictures don't.
+pub fn draw_pointer(w: &Window, p: &egui::Painter) {
+    if let Some(player) = w.capture.as_ref().filter(|p| p.film.is_some()) {
+        crate::scene::draw_arrow(p, player.pointer);
+    }
+}
+
 fn pose(w: &mut Window, name: &str) {
     w.cfg = Config::default();
     w.greet_at = None;

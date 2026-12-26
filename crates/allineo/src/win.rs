@@ -126,10 +126,10 @@ pub fn dress(hwnd: HWND, outline: u8) {
 /// Gives the taskbar and Alt+Tab the icon in exactly the size they show, straight from the exe.
 fn set_icons(hwnd: HWND) {
     unsafe {
-        let dpi = GetDpiForWindow(hwnd);
+        let (dpi, icon) = (GetDpiForWindow(hwnd), 1usize);
         for (kind, points) in [(ICON_SMALL, 16), (ICON_BIG, 24)] {
             let px = (points * dpi as i32 + 48) / 96;
-            let icon = LoadImageW(GetModuleHandleW(null()), 1usize as *const u16, IMAGE_ICON, px, px, LR_SHARED);
+            let icon = LoadImageW(GetModuleHandleW(null()), icon as *const u16, IMAGE_ICON, px, px, LR_SHARED);
             SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
         }
     }

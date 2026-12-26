@@ -1074,6 +1074,8 @@ impl eframe::App for Window {
 
         ui.painter().rect_filled(ctx.content_rect(), 0, theme::BG);
         self.frame(ui);
+        #[cfg(feature = "capture")]
+        crate::capture::draw_pointer(self, ui.painter());
 
         // Ask for another frame only if there's something to see. When nothing moves, nothing runs,
         // except the small clock once a minute.

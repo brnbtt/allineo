@@ -897,8 +897,7 @@ const STRETCH: Outline = (
     &[[0, 1, 9], [4, 5, 6], [2, 3, 7], [2, 7, 8]],
 );
 
-fn draw_pointer(p: &Painter, at: Pos2, script: &Script) {
-    let (outline, parts) = if script.mask == 0 { ARROW } else { STRETCH };
+fn draw_shape(p: &Painter, at: Pos2, (outline, parts): Outline) {
     let points: Vec<Pos2> = outline.iter().map(|&(x, y)| at + vec2(x, y)).collect();
     let mut mesh = Mesh::default();
     for &v in &points {
@@ -909,6 +908,16 @@ fn draw_pointer(p: &Painter, at: Pos2, script: &Script) {
     }
     p.add(Shape::mesh(mesh));
     p.add(Shape::closed_line(points, Stroke::new(1.4, rgb(10, 10, 10))));
+}
+
+/// The pointer of whoever watches, for recordings.
+#[cfg(feature = "capture")]
+pub fn draw_arrow(p: &Painter, at: Pos2) {
+    draw_shape(p, at, ARROW);
+}
+
+fn draw_pointer(p: &Painter, at: Pos2, script: &Script) {
+    draw_shape(p, at, if script.mask == 0 { ARROW } else { STRETCH });
     if script.key {
         let r = rect(at.x + 16.0, at.y + 16.0, 40.0, 24.0);
         p.rect_filled(r, 6, Color32::from_gray(242));

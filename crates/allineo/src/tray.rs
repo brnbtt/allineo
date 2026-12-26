@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::menu::{self, LINE};
-use crate::paths::APP;
+use crate::paths::ID;
 use crate::win::{agent_class, wide};
 
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -51,7 +51,7 @@ pub fn create_window(proc_: WNDPROC) -> Result<HWND, String> {
         };
         RegisterClassW(&wc);
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
-        let title = wide(&format!("{APP} agent"));
+        let title = wide(&format!("{ID} agent"));
         let hwnd =
             CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
         if hwnd.is_null() { Err("Couldn't create the agent window.".into()) } else { Ok(hwnd) }
@@ -78,7 +78,7 @@ fn data(hwnd: HWND, paused: bool) -> NOTIFYICONDATAW {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = icon(paused);
-    let tip = if paused { format!("{APP} · paused") } else { APP.to_string() };
+    let tip = if paused { format!("{ID} · paused") } else { ID.to_string() };
     let tip: Vec<u16> = tip.encode_utf16().take(nid.szTip.len() - 1).collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid

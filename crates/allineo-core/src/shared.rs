@@ -16,12 +16,13 @@ use crate::geom::{Insets, Rect};
 /// updates. Bump `VERSION` **and** the name whenever the layout changes, so an old hook in a
 /// long-running app never reads a newer layout.
 pub fn shared_name() -> String {
-    format!("Local\\{}.shared.v1", crate::ID)
+    format!("Local\\{}.shared.v2", crate::ID)
 }
 pub const MAGIC: u32 = u32::from_le_bytes(*b"WMAG");
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MAX_WINDOWS: usize = 256;
 pub const MAX_MONITORS: usize = 16;
+pub const MAX_ISLANDS: usize = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,31 +32,39 @@ pub struct MonitorRects {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Snapshot {
     /// HWND of the window being moved/resized.
     pub target_hwnd: u64,
+    /// Which drag this belongs to: the same while a snapshot is only brought up to date.
+    pub drag: u32,
     /// Outer rect -> visible frame of the target, in physical pixels.
     pub insets: Insets,
     /// Config already scaled to physical pixels for the target's monitor.
     pub config: Config,
     pub window_count: u32,
     pub monitor_count: u32,
+    pub island_count: u32,
     /// Visible frames of the other windows, top of the z-order first.
     pub windows: [Rect; MAX_WINDOWS],
     pub monitors: [MonitorRects; MAX_MONITORS],
+    /// Islands of a bar that doesn't fill the strip it reserves (see [`crate::bar`]).
+    pub islands: [Rect; MAX_ISLANDS],
 }
 
 impl Snapshot {
     pub fn empty() -> Self {
         Self {
             target_hwnd: 0,
+            drag: 0,
             insets: Insets::default(),
             config: Config::DEFAULT,
             window_count: 0,
             monitor_count: 0,
+            island_count: 0,
             windows: [Rect::default(); MAX_WINDOWS],
             monitors: [MonitorRects::default(); MAX_MONITORS],
+            islands: [Rect::default(); MAX_ISLANDS],
         }
     }
 
@@ -67,6 +76,10 @@ impl Snapshot {
         &self.monitors[..(self.monitor_count as usize).min(MAX_MONITORS)]
     }
 
+    pub fn islands(&self) -> &[Rect] {
+        &self.islands[..(self.island_count as usize).min(MAX_ISLANDS)]
+    }
+
     /// Returns false when full.
     pub fn push_window(&mut self, r: Rect) -> bool {
         let n = self.window_count as usize;
@@ -75,6 +88,16 @@ impl Snapshot {
         }
         self.windows[n] = r;
         self.window_count += 1;
+        true
+    }
+
+    pub fn push_island(&mut self, r: Rect) -> bool {
+        let n = self.island_count as usize;
+        if n >= MAX_ISLANDS {
+            return false;
+        }
+        self.islands[n] = r;
+        self.island_count += 1;
         true
     }
 

@@ -53,13 +53,34 @@ Snap targets, per edge of the dragged window:
   top and left to left while moving; any matching edge while resizing);
 - **screen edges**: each monitor's work area, so the taskbar edge counts, except where two
   displays meet;
+- **islands**: a bar made of separate islands (levigo) reserves a strip along the whole edge, but
+  only the islands in it are real. Windows stop at those and move freely between them, down to the
+  edge of the screen (see below);
 - **between displays** (config file only, `between_displays`): resist at shared display edges
   too.
 
 Only windows you can actually see count: minimised, cloaked (other virtual desktops) and tool
 windows are skipped, and so is any window completely covered by another one above it, snappable or
 not (a full-screen video or game hides everything behind it). Click-through and layered windows
-(overlays, screen dimmers) don't count as covering anything.
+(overlays, screen dimmers) don't count as covering anything, and a window with a region of its own
+covers only what's inside it.
+
+Walls are only solid from the outside. A window that lies over another one, or over the taskbar,
+pauses where it leaves it but always gets through.
+
+### Islands
+
+levigo draws all its islands in one click-through window over the whole screen, so their windows say
+nothing about where they are. Its second window per screen, which takes the clicks, has a region
+(`SetWindowRgn`) in the exact shape of the islands, and any process can read that. allineo relies on:
+
+- the window class, `SmoothShell` or `LevigoShell` (`crates/allineo/src/islands.rs`);
+- each island's part of the region reaching the screen edge, which panels and menus don't.
+
+`allineo_core::bar` turns the region into islands. The reserved strip counts as theirs only if it's
+about as deep as they are and Explorer's taskbar isn't in view there. Otherwise, as with the
+normal taskbar or any other program that reserves space, the whole edge stays a wall. Above an island
+windows stop at the edge of the strip, level with maximised windows.
 
 The Windows move/size loop computes every proposed rect from the pointer offset relative to the
 drag start, not from the rect returned last time. So the engine is fed the *unmodified* proposal on
@@ -80,11 +101,19 @@ SetWinEventHook(MOVESIZESTART)  ──────────►  (out-of-conte
                                               WM_MOVING / WM_SIZING:
                                                 rect → physical px → engine
                                                 → write snapped rect back
+  │ every 100 ms: look again, publish
+  │ if something changed           ──────►    lines replaced, hold kept
 MOVESIZEEND → UnhookWindowsHookEx             WM_EXITSIZEMOVE → unsubclass
 ```
 
 - **No global hook.** The DLL is loaded only into the process whose window you're dragging, and
   only during the drag. Nothing runs in other processes and nothing polls while idle.
+- **What's around the window can change during a drag**: the bar hides or grows, a window closes, a
+  display comes or goes, or the window reaches one with another scaling. So the agent looks again ten
+  times a second until the drag ends. Windows that appear during a drag aren't added: those are mostly
+  Windows' own (snap layouts, the preview of where a window will go).
+- **The hook measures the invisible borders itself**, on the window's own thread, and again when the
+  window is restored from maximised or its scaling changes, since both change them.
 - **The native move loop stays in charge**, so Snap, Snap Layouts and window shake keep working;
   allineo only adjusts the rect Windows proposes. The hook goes first and the app still gets the
   final say, so apps that enforce an aspect ratio or a minimum size keep working.
@@ -152,6 +181,14 @@ cargo test                     # engine, config and icon tests
 sharing the outer one would deadlock on cargo's build lock) and embeds the DLL, plus the icons
 drawn in `src/icon.rs`.
 
+End-to-end check on a hidden desktop, with the real agent and hook. It doesn't use the mouse or
+keyboard and doesn't touch open windows or an installed allineo:
+
+```powershell
+$env:ALLINEO_ID = "allineo-preview"; cargo build --release -p allineo --bins --examples
+.\target\release\examples\hiddentest.exe
+```
+
 End-to-end checks with synthetic mouse input (each takes over the mouse for a few seconds and
 needs the agent running):
 
@@ -202,6 +239,7 @@ crates/
   allineo-core/   snapping engine, geometry, config, shared-memory layout (no dependencies)
   allineo-hook/   cdylib loaded into the dragged window's process
   allineo/        the app: settings window (ui, scene, theme), agent, tray, menu, install
+    examples/hiddentest.rs end-to-end tests on a hidden desktop
     examples/dragtest.rs   end-to-end tests with synthetic mouse input
     examples/demo.rs       records the README demo
 ```

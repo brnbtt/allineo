@@ -18,18 +18,22 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use allineo_core::Session;
 use allineo_core::engine::edges;
 use allineo_core::geom::{Insets, Rect};
-use allineo_core::shared::{SharedBlock, shared_name};
+use allineo_core::shared::{SharedBlock, Snapshot, shared_name};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
 };
 use windows_sys::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile, OpenFileMappingW};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CWPSTRUCT, CallNextHookEx, GetWindowRect, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY, WM_SIZING,
+    CWPSTRUCT, CallNextHookEx, GetWindowRect, IsZoomed, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY,
+    WM_SIZING,
 };
 
 const SUBCLASS_ID: usize = 0x574D_4147; // "WMAG"
@@ -40,11 +44,33 @@ static STATE: Mutex<Option<Active>> = Mutex::new(None);
 
 struct Active {
     hwnd: usize,
+    /// Which drag, and which state of the snapshot for it.
+    drag: u32,
     session_id: u32,
     insets: Insets,
+    /// What the invisible borders depend on, when `insets` was measured.
+    look: (bool, u32),
     bypass_vk: u32,
     dpi: DpiMap,
     session: Session,
+}
+
+/// Maximised or not, and the scaling. Both can change while a window is dragged.
+fn look(hwnd: HWND) -> (bool, u32) {
+    // SAFETY: read-only queries.
+    unsafe { (IsZoomed(hwnd) != 0, GetDpiForWindow(hwnd)) }
+}
+
+/// The invisible borders of a window whose outer rect is `outer` right now. Only the window's own
+/// thread can tell: for anyone else it moves between the two questions.
+fn measure_insets(hwnd: HWND, outer: Rect) -> Option<Insets> {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: out-pointer to a RECT of the size we pass.
+    let hr = unsafe {
+        DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, (&raw mut r).cast(), size_of::<RECT>() as u32)
+    };
+    let frame = Rect::new(r.left, r.top, r.right, r.bottom);
+    (hr >= 0 && !frame.is_empty() && outer.contains(&frame)).then(|| Insets::between(outer, frame))
 }
 
 fn shared() -> Option<&'static SharedBlock> {
@@ -186,35 +212,37 @@ fn snap(hwnd: HWND, msg: u32, wparam: WPARAM, rect: &mut RECT) {
         return;
     }
     let mut guard = state();
+    let known = guard.as_ref().is_some_and(|a| a.hwnd == hwnd as usize);
+    // `None` while the app is writing: whoever is already being dragged goes on with what it has.
     let current = shared.session();
-    let fresh = match &*guard {
-        Some(a) => a.hwnd != hwnd as usize || Some(a.session_id) != current,
-        None => true,
+    let news = match &*guard {
+        Some(a) if known => current.is_some_and(|id| id != a.session_id),
+        _ => true,
     };
-    if fresh {
-        let Some((session_id, snapshot)) = shared.read() else { return };
-        if snapshot.target_hwnd != hwnd as u64 {
-            return;
+    if news {
+        match shared.read() {
+            Some((_, snapshot)) if snapshot.target_hwnd != hwnd as u64 => return,
+            Some((session_id, snapshot)) => match guard.as_mut() {
+                Some(a) if known && a.drag == snapshot.drag => {
+                    a.session_id = session_id;
+                    a.bypass_vk = snapshot.config.bypass_vk;
+                    a.session.update(&snapshot);
+                }
+                _ => *guard = Some(start(hwnd, session_id, &snapshot, rect)),
+            },
+            None if known => {}
+            None => return,
         }
-        let dpi = DpiMap::capture(hwnd);
-        trace!(
-            "session {session_id} for {hwnd:?}: {} windows, identity {} scale {:.3}x{:.3}",
-            snapshot.window_count, dpi.identity, dpi.sx, dpi.sy
-        );
-        trace!("  windows {:?} insets {:?}", snapshot.windows(), snapshot.insets);
-        *guard = Some(Active {
-            hwnd: hwnd as usize,
-            session_id,
-            insets: snapshot.insets,
-            bypass_vk: snapshot.config.bypass_vk,
-            dpi,
-            session: Session::from_snapshot(&snapshot),
-        });
     }
     let Some(active) = guard.as_mut() else { return };
+    let look = look(hwnd);
+    let (dpi, outer) = DpiMap::capture(hwnd);
+    if look != active.look || dpi.differs(&active.dpi) {
+        (active.look, active.dpi) = (look, dpi);
+        active.insets = measure_insets(hwnd, outer).unwrap_or(active.insets);
+    }
 
-    let proposed_window = active.dpi.to_physical(*rect);
-    let proposed = active.insets.shrink(proposed_window);
+    let proposed = active.insets.shrink(active.dpi.to_physical(*rect));
     // SAFETY: trivial Win32 call.
     let bypass = active.bypass_vk != 0 && unsafe { GetAsyncKeyState(active.bypass_vk as i32) } < 0;
     let t = now_ms();
@@ -226,7 +254,50 @@ fn snap(hwnd: HWND, msg: u32, wparam: WPARAM, rect: &mut RECT) {
     };
 
     if snapped != proposed {
-        *rect = active.dpi.to_logical(active.insets.grow(snapped));
+        let to = active.dpi.to_logical(active.insets.grow(snapped));
+        *rect = if msg == WM_MOVING { moved(rect, to, proposed, snapped) } else { sized(rect, to, proposed, snapped) };
+    }
+}
+
+/// A move changes where a window is, never how large: in a scaled app both sides are rounded, and
+/// the window would grow or shrink by a pixel.
+fn moved(rect: &RECT, to: RECT, proposed: Rect, snapped: Rect) -> RECT {
+    let left = if snapped.left == proposed.left { rect.left } else { to.left };
+    let top = if snapped.top == proposed.top { rect.top } else { to.top };
+    RECT { left, top, right: left + rect.right - rect.left, bottom: top + rect.bottom - rect.top }
+}
+
+/// A resize only changes the sides that were caught.
+fn sized(rect: &RECT, to: RECT, proposed: Rect, snapped: Rect) -> RECT {
+    let side = |same: bool, was: i32, to: i32| if same { was } else { to };
+    RECT {
+        left: side(snapped.left == proposed.left, rect.left, to.left),
+        top: side(snapped.top == proposed.top, rect.top, to.top),
+        right: side(snapped.right == proposed.right, rect.right, to.right),
+        bottom: side(snapped.bottom == proposed.bottom, rect.bottom, to.bottom),
+    }
+}
+
+/// The first proposal of a drag. The window is still where it was before.
+fn start(hwnd: HWND, session_id: u32, snapshot: &Snapshot, rect: &RECT) -> Active {
+    let (dpi, outer) = DpiMap::capture(hwnd);
+    let insets = measure_insets(hwnd, outer).unwrap_or(snapshot.insets);
+    trace!(
+        "session {session_id} for {hwnd:?}: {} windows, identity {} scale {:.3}x{:.3}",
+        snapshot.window_count, dpi.identity, dpi.sx, dpi.sy
+    );
+    trace!("  windows {:?} insets {insets:?}", snapshot.windows());
+    let mut session = Session::from_snapshot(snapshot);
+    session.start_at(insets.shrink(outer), insets.shrink(dpi.to_physical(*rect)));
+    Active {
+        hwnd: hwnd as usize,
+        drag: snapshot.drag,
+        session_id,
+        insets,
+        look: look(hwnd),
+        bypass_vk: snapshot.config.bypass_vk,
+        dpi,
+        session,
     }
 }
 
@@ -247,7 +318,8 @@ struct DpiMap {
 }
 
 impl DpiMap {
-    fn capture(hwnd: HWND) -> Self {
+    /// The mapping, and the window rect in physical pixels it was made from.
+    fn capture(hwnd: HWND) -> (Self, Rect) {
         let zero = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let (mut l, mut p) = (zero, zero);
         // SAFETY: we're on the window's thread; the previous awareness is
@@ -262,13 +334,19 @@ impl DpiMap {
         }
         let same = (l.left, l.top, l.right, l.bottom) == (p.left, p.top, p.right, p.bottom);
         let ratio = |a: i32, b: i32| if b > 0 { a as f64 / b as f64 } else { 1.0 };
-        Self {
+        let map = Self {
             identity: same,
             log0: (l.left as f64, l.top as f64),
             phys0: (p.left as f64, p.top as f64),
             sx: ratio(p.right - p.left, l.right - l.left),
             sy: ratio(p.bottom - p.top, l.bottom - l.top),
-        }
+        };
+        (map, Rect::new(p.left, p.top, p.right, p.bottom))
+    }
+
+    /// Whether the window reached a display with another scaling since. Not merely a rounding.
+    fn differs(&self, before: &Self) -> bool {
+        (self.sx - before.sx).abs() > 0.05
     }
 
     fn to_physical(self, r: RECT) -> Rect {
@@ -287,5 +365,44 @@ impl DpiMap {
         let x = |v: i32| (self.log0.0 + (v as f64 - self.phys0.0) / self.sx).round() as i32;
         let y = |v: i32| (self.log0.1 + (v as f64 - self.phys0.1) / self.sy).round() as i32;
         RECT { left: x(r.left), top: y(r.top), right: x(r.right), bottom: y(r.bottom) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tuple(r: RECT) -> (i32, i32, i32, i32) {
+        (r.left, r.top, r.right, r.bottom)
+    }
+
+    /// An app that knows nothing about scaling, at 150%.
+    const SCALED: DpiMap = DpiMap { identity: false, log0: (67.0, 67.0), phys0: (100.0, 100.0), sx: 1.5, sy: 1.5 };
+
+    #[test]
+    fn a_caught_move_keeps_the_size_of_a_scaled_window() {
+        for left in 0..20 {
+            let rect = RECT { left, top: 50, right: left + 301, bottom: 251 };
+            let proposed = SCALED.to_physical(rect);
+            for by in 1..6 {
+                let snapped = Rect { left: proposed.left - by, right: proposed.right - by, ..proposed };
+                let r = moved(&rect, SCALED.to_logical(snapped), proposed, snapped);
+                assert_eq!((r.right - r.left, r.top, r.bottom), (301, 50, 251));
+            }
+        }
+    }
+
+    #[test]
+    fn a_caught_resize_leaves_the_other_sides_alone() {
+        // A window made for 150% on a display at 100%: every rect is rounded down.
+        let small = DpiMap { identity: false, log0: (0.0, 0.0), phys0: (0.0, 0.0), sx: 2.0 / 3.0, sy: 2.0 / 3.0 };
+        for left in 0..20 {
+            let rect = RECT { left, top: left + 1, right: 600, bottom: 400 };
+            let proposed = small.to_physical(rect);
+            let snapped = Rect { right: proposed.right - 5, ..proposed };
+            let r = sized(&rect, small.to_logical(snapped), proposed, snapped);
+            assert_eq!(tuple(r), (left, left + 1, r.right, 400));
+            assert!(r.right < 600);
+        }
     }
 }

@@ -18,14 +18,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
+use crate::islands;
 use crate::win::{from_win, rect_zero};
 
 const MIN_SIZE: i32 = 40;
 const IGNORED_CLASSES: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
 
-pub fn capture(target: HWND, config: &Config) -> Snapshot {
+/// The snapshot for a drag that starts now, and which windows are in it.
+pub fn capture(target: HWND, drag: u32, config: &Config) -> (Snapshot, Vec<HWND>) {
     let mut s = Snapshot::empty();
     s.target_hwnd = target as u64;
+    s.drag = drag;
+    let mut hwnds = Vec::new();
+    surroundings(&mut s, target, config);
 
     // SAFETY: plain Win32 queries on a window handle; failures leave zeros.
     unsafe {
@@ -33,13 +38,6 @@ pub fn capture(target: HWND, config: &Config) -> Snapshot {
         GetWindowRect(target, &mut wr);
         let outer = from_win(wr);
         s.insets = Insets::between(outer, frame_bounds(target).unwrap_or(outer));
-
-        let monitor = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
-        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-        s.config = config.scaled(dpi_x);
-
-        EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(monitor_cb), &mut s as *mut Snapshot as LPARAM);
 
         let mut ctx = WindowCtx { target, windows: Vec::with_capacity(96) };
         EnumWindows(Some(window_cb), &mut ctx as *mut WindowCtx as LPARAM);
@@ -50,12 +48,56 @@ pub fn capture(target: HWND, config: &Config) -> Snapshot {
         for (i, w) in ctx.windows.iter().enumerate() {
             let Some(f) = w.frame else { continue };
             let hidden = ctx.windows[..i].iter().any(|above| above.cover.is_some_and(|c| c.contains(&f)));
-            if !hidden && !s.push_window(f) {
+            if hidden {
+                continue;
+            }
+            if !s.push_window(f) {
                 break;
             }
+            hwnds.push(w.hwnd);
+        }
+    }
+    (s, hwnds)
+}
+
+/// The same drag a moment later: windows that closed or moved, islands and displays that changed.
+/// No windows are added. What appears during a drag is mostly Windows' own (snap layouts, the
+/// preview of where a window will go).
+pub fn refresh(before: &Snapshot, hwnds: &[HWND], config: &Config) -> Snapshot {
+    let mut s = Snapshot::empty();
+    s.target_hwnd = before.target_hwnd;
+    s.drag = before.drag;
+    s.insets = before.insets;
+    surroundings(&mut s, before.target_hwnd as HWND, config);
+    for &hwnd in hwnds {
+        if let Some(f) = on_screen(hwnd).then(|| candidate_frame(hwnd)).flatten() {
+            s.push_window(f);
         }
     }
     s
+}
+
+/// Monitors, islands, and the settings for the display the window is on.
+fn surroundings(s: &mut Snapshot, target: HWND, config: &Config) {
+    let mut monitors: Vec<MonitorRects> = Vec::new();
+    // SAFETY: plain Win32 queries; the callback gets the Vec it expects.
+    unsafe {
+        let monitor = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        s.config = config.scaled(dpi_x);
+        EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(monitor_cb), &raw mut monitors as LPARAM);
+    }
+    let bars = islands::regions();
+    for m in monitors {
+        islands::push_monitor(s, m, &bars);
+    }
+}
+
+/// Visible, not minimised, and not on another virtual desktop.
+fn on_screen(hwnd: HWND) -> bool {
+    // SAFETY: read-only queries; a window that is gone isn't visible.
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && !cloaked(hwnd) }
 }
 
 /// Visible frame (without the invisible resize borders) in physical pixels.
@@ -80,6 +122,7 @@ struct WindowCtx {
 
 /// One top-level window, in z-order.
 struct Seen {
+    hwnd: HWND,
     /// Its frame, if it's something to snap to.
     frame: Option<Rect>,
     /// What it hides behind it, if it's opaque and on screen (snappable or not).
@@ -89,10 +132,10 @@ struct Seen {
 unsafe extern "system" fn window_cb(hwnd: HWND, data: LPARAM) -> BOOL {
     // SAFETY: `data` is the &mut WindowCtx passed to EnumWindows.
     let ctx = unsafe { &mut *(data as *mut WindowCtx) };
-    if hwnd == ctx.target || unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 || cloaked(hwnd) {
+    if hwnd == ctx.target || !on_screen(hwnd) {
         return 1;
     }
-    let seen = Seen { frame: candidate_frame(hwnd), cover: cover(hwnd) };
+    let seen = Seen { hwnd, frame: candidate_frame(hwnd), cover: cover(hwnd) };
     if seen.frame.is_some() || seen.cover.is_some() {
         ctx.windows.push(seen);
     }
@@ -109,12 +152,16 @@ fn cloaked(hwnd: HWND) -> bool {
 }
 
 /// The area a visible window hides. Click-through overlays (FPS counters, recording frames) and
-/// layered windows (often fully or partly transparent, like screen dimmers) hide nothing.
+/// layered windows (often fully or partly transparent, like screen dimmers) hide nothing. A window
+/// with a region of its own, like the input window of an island bar, hides nothing outside it.
 fn cover(hwnd: HWND) -> Option<Rect> {
     // SAFETY: read-only queries on a window handle.
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
     if ex & (WS_EX_TRANSPARENT | WS_EX_LAYERED) != 0 {
         return None;
+    }
+    if let Some(parts) = islands::region(hwnd) {
+        return parts.into_iter().max_by_key(|r| r.width() as i64 * r.height() as i64);
     }
     frame_bounds(hwnd).or_else(|| {
         let mut r = rect_zero();
@@ -151,13 +198,13 @@ fn candidate_frame(hwnd: HWND) -> Option<Rect> {
 }
 
 unsafe extern "system" fn monitor_cb(monitor: HMONITOR, _hdc: HDC, _clip: *mut RECT, data: LPARAM) -> BOOL {
-    // SAFETY: `data` is the &mut Snapshot passed to EnumDisplayMonitors.
-    let s = unsafe { &mut *(data as *mut Snapshot) };
+    // SAFETY: `data` is the &mut Vec passed to EnumDisplayMonitors.
+    let monitors = unsafe { &mut *(data as *mut Vec<MonitorRects>) };
     // SAFETY: zeroed MONITORINFO with cbSize set is a valid input.
     let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     if unsafe { GetMonitorInfoW(monitor, &mut mi) } != 0 {
-        s.push_monitor(MonitorRects { bounds: from_win(mi.rcMonitor), work: from_win(mi.rcWork) });
+        monitors.push(MonitorRects { bounds: from_win(mi.rcMonitor), work: from_win(mi.rcWork) });
     }
     1
 }

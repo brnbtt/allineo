@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::ptr::null_mut;
 
+use allineo_core::shared::Snapshot;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
@@ -15,8 +16,9 @@ use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, Unho
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, GetMessageW, GetWindowThreadProcessId, HHOOK, MSG, OBJID_WINDOW, PostQuitMessage,
-    TranslateMessage, UnhookWindowsHookEx, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_SYSTEM_MOVESIZESTART, GWL_STYLE, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HHOOK, IsWindow,
+    KillTimer, MSG, OBJID_WINDOW, PostQuitMessage, SetTimer, TranslateMessage, UnhookWindowsHookEx,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER, WS_CHILD,
 };
 
 use crate::config::Config;
@@ -48,12 +50,22 @@ struct Agent {
     hwnd: HWND,
     tray_shown: bool,
     active: Option<ActiveDrag>,
+    drags: u32,
 }
 
 struct ActiveDrag {
     hwnd: HWND,
     hook: HHOOK,
+    snap: Box<Snapshot>,
+    /// The windows in it.
+    others: Vec<HWND>,
 }
+
+/// While a window is dragged, what's around it is looked at again this often: the bar may hide or
+/// change, windows close, displays come and go, and the window may reach a display with another
+/// scaling. Nothing runs between drags.
+const REFRESH_TIMER: usize = 1;
+const REFRESH_MS: u32 = 100;
 
 thread_local! {
     static AGENT: RefCell<Option<Agent>> = const { RefCell::new(None) };
@@ -78,7 +90,7 @@ pub fn run() -> Result<(), String> {
     let hook = HookLib::load()?;
     let hwnd = tray::create_window(Some(wnd_proc))?;
     AGENT.with(|cell| {
-        *cell.borrow_mut() = Some(Agent { cfg, shared, hook, hwnd, tray_shown: false, active: None });
+        *cell.borrow_mut() = Some(Agent { cfg, shared, hook, hwnd, tray_shown: false, active: None, drags: 0 });
     });
     with_agent(Agent::sync_tray);
 
@@ -148,6 +160,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 Some(tray::Choice::Quit) => unsafe { PostQuitMessage(0) },
                 None => {}
             }
+            0
+        }
+        WM_TIMER if wparam == REFRESH_TIMER => {
+            with_agent(Agent::refresh);
             0
         }
         WM_AGENT_RELOAD => {
@@ -227,6 +243,10 @@ impl Agent {
         if !self.cfg.enabled {
             return;
         }
+        // A document inside its app's own window: the edges of other windows mean nothing there.
+        if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_CHILD != 0 {
+            return;
+        }
         let mut pid = 0u32;
         // SAFETY: valid out-pointer.
         let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
@@ -241,7 +261,8 @@ impl Agent {
             return;
         }
 
-        let snap = snapshot::capture(hwnd, &self.cfg.engine());
+        self.drags = self.drags.wrapping_add(1);
+        let (snap, others) = snapshot::capture(hwnd, self.drags, &self.cfg.engine());
         self.shared.publish(&snap);
 
         let hook = self.hook.hook_thread(tid);
@@ -252,12 +273,31 @@ impl Agent {
             return;
         }
         log!(
-            "drag start {hwnd:?}: {} windows, {} monitors, insets {:?}",
+            "drag start {hwnd:?}: {} windows, {} monitors, islands {:?}, insets {:?}",
             snap.window_count,
             snap.monitor_count,
+            snap.islands(),
             snap.insets
         );
-        self.active = Some(ActiveDrag { hwnd, hook });
+        self.active = Some(ActiveDrag { hwnd, hook, snap: Box::new(snap), others });
+        // SAFETY: a timer of our own window.
+        unsafe { SetTimer(self.hwnd, REFRESH_TIMER, REFRESH_MS, None) };
+    }
+
+    fn refresh(&mut self) {
+        let Some(a) = &mut self.active else { return };
+        // SAFETY: read-only query.
+        if unsafe { IsWindow(a.hwnd) } == 0 {
+            // Its app closed or crashed; no end of the drag is reported then.
+            self.end_active();
+            return;
+        }
+        let now = snapshot::refresh(&a.snap, &a.others, &self.cfg.engine());
+        if now != *a.snap {
+            log!("changed during the drag: {} windows, islands {:?}", now.window_count, now.islands());
+            self.shared.publish(&now);
+            *a.snap = now;
+        }
     }
 
     fn end(&mut self, hwnd: HWND) {
@@ -268,8 +308,11 @@ impl Agent {
 
     fn end_active(&mut self) {
         if let Some(a) = self.active.take() {
-            // SAFETY: hook handle we created.
-            unsafe { UnhookWindowsHookEx(a.hook) };
+            // SAFETY: timer and hook we created.
+            unsafe {
+                KillTimer(self.hwnd, REFRESH_TIMER);
+                UnhookWindowsHookEx(a.hook);
+            }
             self.shared.clear_target();
             log!("drag end {:?}", a.hwnd);
         }

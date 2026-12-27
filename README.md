@@ -44,7 +44,8 @@ learn, your windows just behave.
 ### 1. Drag a window toward another
 
 As the edges meet, the window stops flush against its neighbour, as if it hit a wall: no gap, no
-overlap, and no jump. Screen edges and the taskbar work the same way.
+overlap, and no jump. Screen edges and the taskbar work the same way. If your bar is made of separate
+islands (levigo), windows stop at the islands and move freely between them.
 
 ### 2. Keep pushing, or pull back
 

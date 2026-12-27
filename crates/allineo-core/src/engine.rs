@@ -70,6 +70,14 @@ impl Side {
     const fn mask(self) -> u8 {
         1 << self as u8
     }
+
+    /// The way this side travels when it runs into something.
+    const fn outward(self) -> i32 {
+        match self {
+            Side::Left | Side::Top => -1,
+            Side::Right | Side::Bottom => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,15 +116,12 @@ struct Lines {
 }
 
 impl Lines {
-    fn build(windows: &[Rect], monitors: &[MonitorRects], cfg: &Config) -> Self {
+    fn build(windows: &[Rect], monitors: &[MonitorRects], islands: &[Rect], cfg: &Config) -> Self {
         let mut l = Lines::default();
         let f = cfg.flags;
         for w in windows.iter().filter(|w| !w.is_empty()) {
             if f & flags::OUTER_EDGES != 0 {
-                l.push(Side::Left, w.right, w.top, w.bottom, Rule::Overlap);
-                l.push(Side::Right, w.left, w.top, w.bottom, Rule::Overlap);
-                l.push(Side::Top, w.bottom, w.left, w.right, Rule::Overlap);
-                l.push(Side::Bottom, w.top, w.left, w.right, Rule::Overlap);
+                l.push_around(w);
             }
             if f & flags::ALIGNED_EDGES != 0 {
                 l.push(Side::Left, w.left, w.top, w.bottom, Rule::Adjacent);
@@ -127,6 +132,9 @@ impl Lines {
         }
         let screen = f & flags::SCREEN_EDGES != 0;
         let between = f & flags::MONITOR_BOUNDS != 0;
+        if screen {
+            islands.iter().for_each(|i| l.push_around(i));
+        }
         for (i, m) in monitors.iter().enumerate() {
             for side in SIDES {
                 // Parts of this monitor's edge that another display continues past.
@@ -157,6 +165,14 @@ impl Lines {
             }
         }
         l
+    }
+
+    /// The four walls around `r`.
+    fn push_around(&mut self, r: &Rect) {
+        self.push(Side::Left, r.right, r.top, r.bottom, Rule::Overlap);
+        self.push(Side::Right, r.left, r.top, r.bottom, Rule::Overlap);
+        self.push(Side::Top, r.bottom, r.left, r.right, Rule::Overlap);
+        self.push(Side::Bottom, r.top, r.left, r.right, Rule::Overlap);
     }
 
     fn push(&mut self, side: Side, pos: i32, lo: i32, hi: i32, rule: Rule) {
@@ -239,6 +255,7 @@ struct Lock {
     dir: i32,
     /// How far past the line the pointer already was when it was caught (fast approaches).
     overshoot: i32,
+    /// Running into a real edge. Leaving one (out of an overlap) only pauses, like an alignment.
     wall: bool,
 }
 
@@ -267,11 +284,18 @@ impl Detent {
     fn step(&mut self, proposed: i32, cands: &[Candidate], cfg: &Config, allow_new: bool, hold: Hold) -> i32 {
         let prev = self.prev.replace(proposed);
 
-        if let Some(l) = self.lock {
-            let still_applies = cands.iter().any(|c| c.key == l.key);
+        if let Some(l) = &mut self.lock {
+            // Not necessarily the same line: sliding from one neighbour to the next, their edges
+            // may be flush. Where a real edge and an alignment meet (tiled windows), the edge counts.
+            let here = cands.iter().filter(|c| c.key.side == l.key.side && c.target == l.target);
+            let same = here.max_by_key(|c| c.wall);
+            if let Some(c) = same {
+                l.key = c.key;
+                l.wall = c.wall && l.dir == c.key.side.outward();
+            }
             let pushed = (proposed - l.target) * l.dir;
             let broke_through = pushed - l.overshoot > if l.wall { hold.wall } else { hold.align };
-            if still_applies && pushed >= -cfg.catch_distance && !broke_through {
+            if same.is_some() && pushed >= -cfg.catch_distance && !broke_through {
                 return l.target;
             }
             // Released this frame; don't immediately grab a line again or a
@@ -294,7 +318,9 @@ impl Detent {
         for c in cands {
             let before = (prev - c.target) * dir;
             let now = (proposed - c.target) * dir;
-            if before < 0 && now >= -cfg.catch_distance {
+            // Already touching a wall and pushing into it counts as reaching it.
+            let into = c.wall && dir == c.key.side.outward();
+            if (before < 0 || before == 0 && into) && now >= -cfg.catch_distance {
                 let dist = -before;
                 if best.is_none_or(|(d, _)| dist < d) {
                     best = Some((dist, c));
@@ -305,7 +331,8 @@ impl Detent {
         match best {
             Some((_, c)) => {
                 let overshoot = ((proposed - c.target) * dir).max(0);
-                self.lock = Some(Lock { key: c.key, target: c.target, dir, overshoot, wall: c.wall });
+                let wall = c.wall && dir == c.key.side.outward();
+                self.lock = Some(Lock { key: c.key, target: c.target, dir, overshoot, wall });
                 c.target
             }
             None => proposed,
@@ -370,6 +397,10 @@ pub struct Held {
     pub limit: i32,
 }
 
+/// A window further than this from its first proposal wasn't on its way there: it was restored or
+/// placed.
+const SEED_REACH: i32 = 64;
+
 /// Snapping state for one drag (one move or one resize of one window).
 #[derive(Debug)]
 pub struct Session {
@@ -379,24 +410,50 @@ pub struct Session {
     y: Detent,
     sides: [Detent; 4],
     speed: Speed,
+    /// Size of the last proposal of a move.
+    size: Option<(i32, i32)>,
     buf: Vec<Candidate>,
 }
 
 impl Session {
     pub fn new(windows: &[Rect], monitors: &[MonitorRects], cfg: Config) -> Self {
+        Self::with_islands(windows, monitors, &[], cfg)
+    }
+
+    pub fn with_islands(windows: &[Rect], monitors: &[MonitorRects], islands: &[Rect], cfg: Config) -> Self {
         Self {
-            lines: Lines::build(windows, monitors, &cfg),
+            lines: Lines::build(windows, monitors, islands, &cfg),
             cfg,
             x: Detent::default(),
             y: Detent::default(),
             sides: Default::default(),
             speed: Speed::default(),
+            size: None,
             buf: Vec::with_capacity(64),
         }
     }
 
     pub fn from_snapshot(s: &Snapshot) -> Self {
-        Self::new(s.windows(), s.monitors(), s.config)
+        Self::with_islands(s.windows(), s.monitors(), s.islands(), s.config)
+    }
+
+    /// Something around the window changed during the drag. What it's held at stays held if it's
+    /// still there.
+    pub fn update(&mut self, s: &Snapshot) {
+        self.cfg = s.config;
+        self.lines = Lines::build(s.windows(), s.monitors(), s.islands(), &s.config);
+    }
+
+    /// Where the window is before its first proposal, so a window already touching something is
+    /// stopped by it too: the first proposal is already past it.
+    pub fn start_at(&mut self, now: Rect, proposed: Rect) {
+        if SIDES.iter().any(|&s| (edge(&now, s) - edge(&proposed, s)).abs() > SEED_REACH) {
+            return;
+        }
+        (self.x.prev, self.y.prev) = (Some(now.left), Some(now.top));
+        for side in SIDES {
+            self.sides[side as usize].prev = Some(edge(&now, side));
+        }
     }
 
     /// What the window is being held at. Only looks: the settings window draws it.
@@ -405,7 +462,7 @@ impl Session {
         [&self.x, &self.y].into_iter().chain(&self.sides).filter_map(move |d| {
             let lock = d.lock?;
             let Key { side, index } = lock.key;
-            let line = self.lines.by_side[side as usize][index as usize];
+            let line = self.lines.by_side[side as usize].get(index as usize)?;
             let hold = self.hold(if matches!(side, Side::Left | Side::Right) { vx } else { vy });
             Some(Held {
                 side: side.mask(),
@@ -482,7 +539,16 @@ impl Session {
         }
         let (w, h) = (proposed.width(), proposed.height());
 
-        self.collect(&[(Side::Top, 0), (Side::Bottom, -h)], proposed.left, proposed.right, true);
+        // Restored from maximised or snapped, or resized by a display with another scaling: the
+        // window didn't travel here, so it crossed nothing. (Scaled apps vary by a pixel or two.)
+        if self.size.replace((w, h)).is_some_and(|(pw, ph)| (pw - w).abs() > 8 || (ph - h).abs() > 8) {
+            (self.x, self.y) = Default::default();
+        }
+
+        // Where the window is, not where the pointer has pushed to: held at the side of a
+        // neighbour it isn't above or below it.
+        let left = self.x.lock.map_or(proposed.left, |l| l.target);
+        self.collect(&[(Side::Top, 0), (Side::Bottom, -h)], left, left + w, true);
         let y = self.y.step(proposed.top, &self.buf, &self.cfg, !fast, hold_y);
 
         self.collect(&[(Side::Left, 0), (Side::Right, -w)], y, y + h, true);
@@ -503,11 +569,12 @@ impl Session {
             if moving & side.mask() == 0 {
                 continue;
             }
-            let (value, lo, hi) = match side {
-                Side::Left => (proposed.left, proposed.top, proposed.bottom),
-                Side::Top => (proposed.top, proposed.left, proposed.right),
-                Side::Right => (proposed.right, proposed.top, proposed.bottom),
-                Side::Bottom => (proposed.bottom, proposed.left, proposed.right),
+            // The other edges where they are held, not where the pointer has pushed to.
+            let at = |s: Side| self.sides[s as usize].lock.map_or(edge(&proposed, s), |l| l.target);
+            let value = edge(&proposed, side);
+            let (lo, hi) = match side {
+                Side::Left | Side::Right => (at(Side::Top), at(Side::Bottom)),
+                Side::Top | Side::Bottom => (at(Side::Left), at(Side::Right)),
             };
             let v = if skip {
                 self.sides[side as usize].passthrough(value)
@@ -789,6 +856,168 @@ mod tests {
         let mut s = Session::new(&[], &[left, right], cfg());
         let low = drag_x(&mut s, at(1500, 800, 300, 200), 1700, 2, 16.0);
         assert!(low.iter().any(|&(p, a)| p > 1620 && a == 1620));
+    }
+
+    /// Moves `win` along `path` in steps of `step` px, 16 ms apart; returns where it ends up.
+    fn drag(s: &mut Session, win: Rect, path: &[(i32, i32)], step: i32) -> Rect {
+        let (mut x, mut y, mut t) = (win.left, win.top, 0.0);
+        let mut last = s.on_move(win, t, false);
+        for &(tx, ty) in path {
+            while (x, y) != (tx, ty) {
+                x += (tx - x).clamp(-step, step);
+                y += (ty - y).clamp(-step, step);
+                t += 16.0;
+                last = s.on_move(at(x, y, win.width(), win.height()), t, false);
+            }
+        }
+        last
+    }
+
+    /// Two islands with a gap from 700 to 1200.
+    fn island_bar() -> Session {
+        let bounds = Rect::new(0, 0, 1920, 1080);
+        let islands = [Rect::new(0, 1040, 700, 1080), Rect::new(1200, 1040, 1920, 1080)];
+        Session::with_islands(&[], &[MonitorRects { bounds, work: bounds }], &islands, Config::DEFAULT)
+    }
+
+    #[test]
+    fn islands_stop_windows_and_gaps_dont() {
+        // Creeping down over the gap: past the islands' top, to the real bottom of the screen.
+        let gap = at(750, 700, 400, 300);
+        assert_eq!(drag(&mut island_bar(), gap, &[(750, 760)], 1).bottom, 1060);
+        assert_eq!(drag(&mut island_bar(), gap, &[(750, 830)], 1).bottom, 1080);
+
+        // Partly above an island: stops on it.
+        let above = at(650, 700, 400, 300);
+        assert_eq!(drag(&mut island_bar(), above, &[(650, 790)], 1).bottom, 1040);
+
+        // Down in the gap, then sideways: stops at the island's side, left and right.
+        assert_eq!(drag(&mut island_bar(), gap, &[(750, 760), (600, 760)], 1).left, 700);
+        assert_eq!(drag(&mut island_bar(), gap, &[(750, 760), (900, 760)], 1).right, 1200);
+
+        // Held on an island and slid over the gap, the window comes down to the pointer.
+        assert_eq!(drag(&mut island_bar(), above, &[(650, 760), (750, 760)], 1).bottom, 1060);
+    }
+
+    #[test]
+    fn resizing_into_a_gap() {
+        let size_to = |left: i32| {
+            let mut s = island_bar();
+            let mut last = Rect::default();
+            for (i, b) in (1000..=1070).enumerate() {
+                last = s.on_size(Rect::new(left, 700, 1150, b), edges::BOTTOM, i as f64 * 16.0, false);
+            }
+            last.bottom
+        };
+        assert_eq!(size_to(750), 1070, "over the gap");
+        assert_eq!(size_to(650), 1040, "over an island");
+    }
+
+    #[test]
+    fn a_window_held_by_a_neighbour_is_not_over_it() {
+        // Held at the left side of `other` with the pointer 40 px into it, then slowly down past
+        // its bottom. The window was never above or below it, so nothing is in the way.
+        let other = Rect::new(660, 130, 1080, 530);
+        let mut s = Session::new(&[other], &[], Config::DEFAULT);
+        drag(&mut s, at(250, 250, 360, 290), &[(340, 250)], 1);
+        for y in 250..540 {
+            let r = s.on_move(at(340, y, 360, 290), 2000.0 + 16.0 * y as f64, false);
+            assert_eq!(r.top, y);
+        }
+
+        // Resizing by a corner: held on top of `other`, the right side passes `other`'s left.
+        let mut s = Session::new(&[Rect::new(600, 500, 900, 900)], &[], Config::DEFAULT);
+        let mut t = 0.0;
+        let mut size = |right: i32, bottom: i32| {
+            t += 16.0;
+            s.on_size(Rect::new(400, 300, right, bottom), edges::RIGHT | edges::BOTTOM, t, false)
+        };
+        for b in 450..540 {
+            size(700, b);
+        }
+        for r in (601..700).rev() {
+            assert_eq!(size(r, 540), Rect::new(400, 300, r, 500));
+        }
+        assert_eq!(size(590, 540).right, 590);
+    }
+
+    #[test]
+    fn sliding_from_one_neighbour_to_the_next_stays_docked() {
+        // Two windows on top of each other with the same left side.
+        let stack = [Rect::new(800, 0, 1200, 400), Rect::new(800, 400, 1200, 900)];
+        let mut s = Session::new(&stack, &[], Config { flags: flags::OUTER_EDGES, ..Config::DEFAULT });
+        let last = drag(&mut s, at(450, 100, 300, 200), &[(530, 100), (530, 600)], 1);
+        assert_eq!(last.right, 800);
+    }
+
+    #[test]
+    fn a_real_edge_counts_where_an_alignment_meets_it() {
+        // Resized by its bottom right corner into the place between two tiled windows: the one
+        // below ends exactly where the one beside it begins.
+        let below = Rect::new(100, 500, 800, 900);
+        let beside = Rect::new(800, 100, 1200, 900);
+        let mut s = Session::new(&[below, beside], &[], Config::DEFAULT);
+        let mut last = Rect::default();
+        for i in 0..100 {
+            let p = Rect::new(100, 100, 750 + i, 450 + i);
+            last = s.on_size(p, edges::RIGHT | edges::BOTTOM, i as f64 * 16.0, false);
+        }
+        assert_eq!(last, Rect::new(100, 100, 800, 500));
+    }
+
+    #[test]
+    fn a_window_already_touching_is_stopped_too() {
+        // Dropped flush against the screen edge, then grabbed again and pushed into it.
+        let docked = at(1620, 100, 300, 200);
+        let first = at(1622, 100, 300, 200);
+        let mut s = Session::new(&[], &[monitor()], Config::DEFAULT);
+        s.start_at(docked, first);
+        assert_eq!(drag(&mut s, first, &[(1700, 100)], 1).left, 1620);
+        // Pulling away from it is free from the first pixel.
+        let mut s = Session::new(&[], &[monitor()], Config::DEFAULT);
+        s.start_at(docked, at(1619, 100, 300, 200));
+        assert_eq!(s.on_move(at(1619, 100, 300, 200), 0.0, false).left, 1619);
+    }
+
+    #[test]
+    fn slowly_leaving_an_overlap_is_not_a_solid_wall() {
+        // The window lies over `other`; dragged slowly off it, its left side passes `other`'s
+        // right side. There's nothing there to run into.
+        let other = Rect::new(400, 100, 800, 500);
+        let mut s = Session::new(&[other], &[], Config::DEFAULT);
+        assert_eq!(drag(&mut s, at(700, 200, 300, 200), &[(900, 200)], 1).left, 900);
+    }
+
+    #[test]
+    fn a_restored_window_crossed_nothing() {
+        // Maximised, then dragged off: the first proposals may still have the old size.
+        let other = Rect::new(500, 0, 700, 1000);
+        let (full, restored) = (at(0, 0, 1920, 1040), at(900, 5, 600, 400));
+        let mut s = Session::new(&[other], &[], Config::DEFAULT);
+        s.on_move(full, 0.0, false);
+        assert_eq!(s.on_move(restored, 1000.0, false), restored);
+
+        let mut s = Session::new(&[other], &[], Config::DEFAULT);
+        s.start_at(full, restored);
+        assert_eq!(s.on_move(restored, 0.0, false), restored);
+    }
+
+    #[test]
+    fn changes_during_a_drag_keep_or_drop_the_hold() {
+        let neighbour = Rect::new(800, 100, 1200, 500);
+        let mut snap = Snapshot::empty();
+        snap.push_window(neighbour);
+        let mut s = Session::from_snapshot(&snap);
+        assert_eq!(drag(&mut s, at(450, 200, 300, 200), &[(530, 200)], 1).right, 800);
+        // Another window comes first in the list: still held.
+        snap.windows[0] = Rect::new(0, 900, 100, 1000);
+        snap.push_window(neighbour);
+        s.update(&snap);
+        assert_eq!(s.on_move(at(531, 200, 300, 200), 2000.0, false).right, 800);
+        // The neighbour closes: free.
+        snap.window_count = 1;
+        s.update(&snap);
+        assert_eq!(s.on_move(at(532, 200, 300, 200), 2016.0, false).left, 532);
     }
 
     #[test]

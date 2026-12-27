@@ -7,6 +7,7 @@ mod config;
 mod hooklib;
 mod icon;
 mod install;
+mod islands;
 mod menu;
 mod paths;
 mod scene;

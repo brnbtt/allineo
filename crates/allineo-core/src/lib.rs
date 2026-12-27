@@ -13,6 +13,7 @@ pub const ID: &str = match option_env!("ALLINEO_ID") {
 };
 pub const PREVIEW: bool = option_env!("ALLINEO_ID").is_some();
 
+pub mod bar;
 pub mod config;
 pub mod engine;
 pub mod geom;

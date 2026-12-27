@@ -57,8 +57,8 @@ struct ActiveDrag {
     hwnd: HWND,
     hook: HHOOK,
     snap: Box<Snapshot>,
-    /// The windows in it.
-    others: Vec<HWND>,
+    /// The windows there were when it started.
+    known: snapshot::Known,
 }
 
 /// While a window is dragged, what's around it is looked at again this often: the bar may hide or
@@ -262,7 +262,7 @@ impl Agent {
         }
 
         self.drags = self.drags.wrapping_add(1);
-        let (snap, others) = snapshot::capture(hwnd, self.drags, &self.cfg.engine());
+        let (snap, known) = snapshot::capture(hwnd, self.drags, &self.cfg.engine());
         self.shared.publish(&snap);
 
         let hook = self.hook.hook_thread(tid);
@@ -273,13 +273,13 @@ impl Agent {
             return;
         }
         log!(
-            "drag start {hwnd:?}: {} windows, {} monitors, islands {:?}, insets {:?}",
-            snap.window_count,
+            "drag start {hwnd:?}: {} edges, {} monitors, islands {:?}, insets {:?}",
+            snap.edge_count,
             snap.monitor_count,
             snap.islands(),
             snap.insets
         );
-        self.active = Some(ActiveDrag { hwnd, hook, snap: Box::new(snap), others });
+        self.active = Some(ActiveDrag { hwnd, hook, snap: Box::new(snap), known });
         // SAFETY: a timer of our own window.
         unsafe { SetTimer(self.hwnd, REFRESH_TIMER, REFRESH_MS, None) };
     }
@@ -292,9 +292,9 @@ impl Agent {
             self.end_active();
             return;
         }
-        let now = snapshot::refresh(&a.snap, &a.others, &self.cfg.engine());
+        let now = snapshot::refresh(&a.snap, &a.known, &self.cfg.engine());
         if now != *a.snap {
-            log!("changed during the drag: {} windows, islands {:?}", now.window_count, now.islands());
+            log!("changed during the drag: {} edges, islands {:?}", now.edge_count, now.islands());
             self.shared.publish(&now);
             *a.snap = now;
         }

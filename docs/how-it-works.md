@@ -59,12 +59,12 @@ Snap targets, per edge of the dragged window:
 - **between displays** (config file only, `between_displays`): resist at shared display edges
   too.
 
-Only windows you can actually see count: minimised, cloaked (other virtual desktops) and tool
-windows are skipped, and so is any window completely covered by another one above it, snappable or
-not (a full-screen video or game hides everything behind it). Click-through and layered windows
-(overlays, screen dimmers) don't count as covering anything, and a window with a region of its own
-covers only what's inside it.
-
+Only what you can actually see counts: minimised, cloaked (other virtual desktops) and tool windows
+are skipped, and so is every part of an edge that is behind windows in front of it, snappable or not
+(`allineo_core::visible`; a full-screen video or game hides everything behind it). Click-through and
+transparent windows (overlays, screen dimmers) don't hide anything, a window with a region of its own
+hides only what's inside it, and what a program puts over its own window (a glow, buttons over the
+title bar) doesn't hide that window's edges.
 Walls are only solid from the outside. A window that lies over another one, or over the taskbar,
 pauses where it leaves it but always gets through.
 
@@ -93,8 +93,8 @@ pointer on release comes for free.
 allineo.exe agent (tray, ~2 MB)               the app whose window you drag
 ──────────────────────────────────           ──────────────────────────────
 SetWinEventHook(MOVESIZESTART)  ──────────►  (out-of-context, no injection)
-  │ capture snapshot: other windows'
-  │ DWM frames, monitors, DPI-scaled config
+  │ capture snapshot: visible edges
+  │ of other windows, monitors, DPI-scaled config
   │ → named shared memory (seqlock)
   └ SetWindowsHookEx(WH_CALLWNDPROC,  ─────►  allineo_hook.dll loads
        thread = dragged window's thread)      subclasses the window
@@ -108,10 +108,11 @@ MOVESIZEEND → UnhookWindowsHookEx             WM_EXITSIZEMOVE → unsubclass
 
 - **No global hook.** The DLL is loaded only into the process whose window you're dragging, and
   only during the drag. Nothing runs in other processes and nothing polls while idle.
-- **What's around the window can change during a drag**: the bar hides or grows, a window closes, a
-  display comes or goes, or the window reaches one with another scaling. So the agent looks again ten
-  times a second until the drag ends. Windows that appear during a drag aren't added: those are mostly
-  Windows' own (snap layouts, the preview of where a window will go).
+- **What's around the window can change during a drag**: the bar hides or grows, a window opens,
+  closes or comes to the front, a display comes or goes, or the window reaches one with another
+  scaling. So the agent looks again ten times a second until the drag ends. Of what appears during a
+  drag only windows of apps count: the rest is mostly Windows' own (snap layouts, the preview of where
+  a window will go). A look takes a fraction of a millisecond, in the agent, not in the app.
 - **The hook measures the invisible borders itself**, on the window's own thread, and again when the
   window is restored from maximised or its scaling changes, since both change them.
 - **The native move loop stays in charge**, so Snap, Snap Layouts and window shake keep working;

@@ -89,7 +89,7 @@ fn at_bottom(bounds: &Rect, region: &[Rect]) -> Vec<Rect> {
 mod tests {
     use super::*;
 
-    /// What Windows keeps for the user's bar at 150% (three islands, a 87 px strip), with fewer
+    /// What Windows keeps for a bar at 150% (three islands, an 87 px strip), with fewer
     /// steps in the corners.
     fn islands_4k() -> Vec<Rect> {
         let mut v = Vec::new();

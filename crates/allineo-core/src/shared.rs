@@ -11,16 +11,17 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use crate::config::Config;
 use crate::geom::{Insets, Rect};
+use crate::visible::Edge;
 
 /// Hooks keep this section open for as long as their app runs, across agent restarts and
 /// updates. Bump `VERSION` **and** the name whenever the layout changes, so an old hook in a
 /// long-running app never reads a newer layout.
 pub fn shared_name() -> String {
-    format!("Local\\{}.shared.v2", crate::ID)
+    format!("Local\\{}.shared.v3", crate::ID)
 }
 pub const MAGIC: u32 = u32::from_le_bytes(*b"WMAG");
-pub const VERSION: u32 = 2;
-pub const MAX_WINDOWS: usize = 256;
+pub const VERSION: u32 = 3;
+pub const MAX_EDGES: usize = 1024;
 pub const MAX_MONITORS: usize = 16;
 pub const MAX_ISLANDS: usize = 64;
 
@@ -42,11 +43,11 @@ pub struct Snapshot {
     pub insets: Insets,
     /// Config already scaled to physical pixels for the target's monitor.
     pub config: Config,
-    pub window_count: u32,
+    pub edge_count: u32,
     pub monitor_count: u32,
     pub island_count: u32,
-    /// Visible frames of the other windows, top of the z-order first.
-    pub windows: [Rect; MAX_WINDOWS],
+    /// What can be seen of the edges of the other windows, top of the z-order first.
+    pub edges: [Edge; MAX_EDGES],
     pub monitors: [MonitorRects; MAX_MONITORS],
     /// Islands of a bar that doesn't fill the strip it reserves (see [`crate::bar`]).
     pub islands: [Rect; MAX_ISLANDS],
@@ -59,17 +60,17 @@ impl Snapshot {
             drag: 0,
             insets: Insets::default(),
             config: Config::DEFAULT,
-            window_count: 0,
+            edge_count: 0,
             monitor_count: 0,
             island_count: 0,
-            windows: [Rect::default(); MAX_WINDOWS],
+            edges: [Edge::default(); MAX_EDGES],
             monitors: [MonitorRects::default(); MAX_MONITORS],
             islands: [Rect::default(); MAX_ISLANDS],
         }
     }
 
-    pub fn windows(&self) -> &[Rect] {
-        &self.windows[..(self.window_count as usize).min(MAX_WINDOWS)]
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges[..(self.edge_count as usize).min(MAX_EDGES)]
     }
 
     pub fn monitors(&self) -> &[MonitorRects] {
@@ -81,13 +82,13 @@ impl Snapshot {
     }
 
     /// Returns false when full.
-    pub fn push_window(&mut self, r: Rect) -> bool {
-        let n = self.window_count as usize;
-        if n >= MAX_WINDOWS {
+    pub fn push_edge(&mut self, e: Edge) -> bool {
+        let n = self.edge_count as usize;
+        if n >= MAX_EDGES {
             return false;
         }
-        self.windows[n] = r;
-        self.window_count += 1;
+        self.edges[n] = e;
+        self.edge_count += 1;
         true
     }
 
@@ -224,14 +225,15 @@ mod tests {
 
         let mut snap = Snapshot::empty();
         snap.target_hwnd = 0x1234;
-        snap.push_window(Rect::new(1, 2, 3, 4));
+        let edge = Edge { side: 1, pos: 2, lo: 3, hi: 4 };
+        snap.push_edge(edge);
         let id = unsafe { SharedBlock::publish(block, &snap) };
 
         let (sid, copy) = shared.read().unwrap();
         assert_eq!(sid, id);
         assert_eq!(shared.session(), Some(id));
         assert_eq!(shared.target_hwnd(), 0x1234);
-        assert_eq!(copy.windows(), &[Rect::new(1, 2, 3, 4)]);
+        assert_eq!(copy.edges(), &[edge]);
 
         let id2 = unsafe { SharedBlock::publish(block, &snap) };
         assert_ne!(id, id2);

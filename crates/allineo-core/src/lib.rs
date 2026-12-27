@@ -18,6 +18,7 @@ pub mod config;
 pub mod engine;
 pub mod geom;
 pub mod shared;
+pub mod visible;
 
 pub use config::Config;
 pub use engine::Session;

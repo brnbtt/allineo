@@ -82,7 +82,7 @@ back to the macOS defaults.
   from across the screen.
 - **Truly flush.** Windows 10 and 11 windows have invisible borders around them; allineo ignores
   them, so there are no 7-pixel gaps.
-- **Only what you can see.** Windows hidden behind others, minimised or on another desktop are
+- **Only what you can see.** Windows (or parts of them) behind others, minimised or on another desktop are
   never in the way.
 - **Light.** About 2 MB of memory, and it does nothing at all until you drag a window.
 - **Only touches what you drag.** allineo helps the one window you're moving, only while you move

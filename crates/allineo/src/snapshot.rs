@@ -1,9 +1,11 @@
 //! Captures everything the hook needs for one drag: the target's frame
-//! insets, the visible frames of the other windows and the monitor layout.
+//! insets, what can be seen of the edges of the other windows and the monitor layout.
 
+use std::collections::HashSet;
 use std::ptr::null_mut;
 
-use allineo_core::shared::{MAX_WINDOWS, MonitorRects, Snapshot};
+use allineo_core::shared::{MAX_EDGES, MonitorRects, Snapshot};
+use allineo_core::visible::{Seen, visible_edges};
 use allineo_core::{Config, Insets, Rect};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -12,9 +14,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
-    IsZoomed, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_THICKFRAME,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, LWA_ALPHA, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 use windows_sys::core::BOOL;
 
@@ -24,59 +26,57 @@ use crate::win::{from_win, rect_zero};
 const MIN_SIZE: i32 = 40;
 const IGNORED_CLASSES: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
 
-/// The snapshot for a drag that starts now, and which windows are in it.
-pub fn capture(target: HWND, drag: u32, config: &Config) -> (Snapshot, Vec<HWND>) {
+/// The windows a drag knows about.
+pub type Known = HashSet<usize>;
+
+/// The snapshot for a drag that starts now, and which windows were on screen then.
+pub fn capture(target: HWND, drag: u32, config: &Config) -> (Snapshot, Known) {
     let mut s = Snapshot::empty();
     s.target_hwnd = target as u64;
     s.drag = drag;
-    let mut hwnds = Vec::new();
     surroundings(&mut s, target, config);
-
-    // SAFETY: plain Win32 queries on a window handle; failures leave zeros.
-    unsafe {
-        let mut wr = rect_zero();
-        GetWindowRect(target, &mut wr);
-        let outer = from_win(wr);
-        s.insets = Insets::between(outer, frame_bounds(target).unwrap_or(outer));
-
-        let mut ctx = WindowCtx { target, windows: Vec::with_capacity(96) };
-        EnumWindows(Some(window_cb), &mut ctx as *mut WindowCtx as LPARAM);
-
-        // EnumWindows walks top-down. Skip windows that are completely covered by any window above
-        // them (snappable or not: a full-screen video or game hides everything behind it), since
-        // snapping to something you can't see is confusing.
-        for (i, w) in ctx.windows.iter().enumerate() {
-            let Some(f) = w.frame else { continue };
-            let hidden = ctx.windows[..i].iter().any(|above| above.cover.is_some_and(|c| c.contains(&f)));
-            if hidden {
-                continue;
-            }
-            if !s.push_window(f) {
-                break;
-            }
-            hwnds.push(w.hwnd);
-        }
-    }
-    (s, hwnds)
+    let mut wr = rect_zero();
+    // SAFETY: out-pointer to a RECT.
+    unsafe { GetWindowRect(target, &mut wr) };
+    let outer = from_win(wr);
+    s.insets = Insets::between(outer, frame_bounds(target).unwrap_or(outer));
+    let windows = look(target, None);
+    push_edges(&mut s, &windows);
+    (s, windows.iter().map(|w| w.id).collect())
 }
 
-/// The same drag a moment later: windows that closed or moved, islands and displays that changed.
-/// No windows are added. What appears during a drag is mostly Windows' own (snap layouts, the
-/// preview of where a window will go).
-pub fn refresh(before: &Snapshot, hwnds: &[HWND], config: &Config) -> Snapshot {
+/// The same drag a moment later: windows that opened, closed, moved or changed places, islands and
+/// displays that changed.
+pub fn refresh(before: &Snapshot, known: &Known, config: &Config) -> Snapshot {
+    let target = before.target_hwnd as HWND;
     let mut s = Snapshot::empty();
     s.target_hwnd = before.target_hwnd;
     s.drag = before.drag;
     s.insets = before.insets;
-    surroundings(&mut s, before.target_hwnd as HWND, config);
-    for &hwnd in hwnds {
-        if let Some(f) = on_screen(hwnd).then(|| candidate_frame(hwnd)).flatten() {
-            s.push_window(f);
-        }
-    }
+    surroundings(&mut s, target, config);
+    push_edges(&mut s, &look(target, Some(known)));
     s
 }
 
+fn push_edges(s: &mut Snapshot, windows: &[Seen]) {
+    for e in visible_edges(windows) {
+        if !s.push_edge(e) {
+            break;
+        }
+    }
+}
+
+/// The windows on screen, the topmost first.
+///
+/// With `known`, of those that weren't there before only the windows of apps count. What else
+/// appears during a drag is mostly Windows' own (snap layouts, the preview of where a window will
+/// go), and may cover the whole screen without hiding anything.
+fn look(target: HWND, known: Option<&Known>) -> Vec<Seen> {
+    let mut ctx = WindowCtx { target, known, windows: Vec::with_capacity(96) };
+    // SAFETY: the callback gets the WindowCtx it expects.
+    unsafe { EnumWindows(Some(window_cb), &raw mut ctx as LPARAM) };
+    ctx.windows
+}
 /// Monitors, islands, and the settings for the display the window is on.
 fn surroundings(s: &mut Snapshot, target: HWND, config: &Config) {
     let mut monitors: Vec<MonitorRects> = Vec::new();
@@ -115,18 +115,10 @@ fn frame_bounds(hwnd: HWND) -> Option<Rect> {
     (hr >= 0).then(|| from_win(r)).filter(|r| !r.is_empty())
 }
 
-struct WindowCtx {
+struct WindowCtx<'a> {
     target: HWND,
+    known: Option<&'a Known>,
     windows: Vec<Seen>,
-}
-
-/// One top-level window, in z-order.
-struct Seen {
-    hwnd: HWND,
-    /// Its frame, if it's something to snap to.
-    frame: Option<Rect>,
-    /// What it hides behind it, if it's opaque and on screen (snappable or not).
-    cover: Option<Rect>,
 }
 
 unsafe extern "system" fn window_cb(hwnd: HWND, data: LPARAM) -> BOOL {
@@ -135,13 +127,29 @@ unsafe extern "system" fn window_cb(hwnd: HWND, data: LPARAM) -> BOOL {
     if hwnd == ctx.target || !on_screen(hwnd) {
         return 1;
     }
-    let seen = Seen { hwnd, frame: candidate_frame(hwnd), cover: cover(hwnd) };
-    if seen.frame.is_some() || seen.cover.is_some() {
-        ctx.windows.push(seen);
+    // SAFETY: read-only queries on a window handle.
+    let (style, ex) =
+        unsafe { (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) };
+    let framed = style & WS_CAPTION == WS_CAPTION || style & WS_THICKFRAME != 0;
+    let app = framed && is_app(hwnd, ex);
+    if !app && ctx.known.is_some_and(|k| !k.contains(&(hwnd as usize))) {
+        return 1;
     }
-    (ctx.windows.len() < MAX_WINDOWS * 4) as BOOL
+    // Glows, buttons over a title bar and the like belong to the window that owns them.
+    let part_of = if framed { null_mut() } else { unsafe { GetWindow(hwnd, GW_OWNER) } };
+    if part_of == ctx.target {
+        return 1;
+    }
+    let bounds = frame_bounds(hwnd);
+    // A maximised window hides what's behind it, but isn't something to snap to.
+    let frame = bounds.filter(|f| app && f.width() >= MIN_SIZE && f.height() >= MIN_SIZE);
+    let frame = frame.filter(|_| unsafe { IsZoomed(hwnd) } == 0);
+    let covers = covers(hwnd, ex, framed, bounds);
+    if frame.is_some() || !covers.is_empty() {
+        ctx.windows.push(Seen { id: hwnd as usize, frame, covers, part_of: part_of as usize });
+    }
+    (ctx.windows.len() < MAX_EDGES) as BOOL
 }
-
 fn cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: out-pointer to a u32, as the attribute expects.
@@ -152,51 +160,47 @@ fn cloaked(hwnd: HWND) -> bool {
 }
 
 /// The area a visible window hides. Click-through overlays (FPS counters, recording frames) and
-/// layered windows (often fully or partly transparent, like screen dimmers) hide nothing. A window
-/// with a region of its own, like the input window of an island bar, hides nothing outside it.
-fn cover(hwnd: HWND) -> Option<Rect> {
-    // SAFETY: read-only queries on a window handle.
-    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    if ex & (WS_EX_TRANSPARENT | WS_EX_LAYERED) != 0 {
-        return None;
+/// layered windows (often fully or partly transparent, like screen dimmers) hide nothing, except
+/// the ordinary window of an app that is merely set to be opaque. A window with a region of its
+/// own, like the input window of an island bar, hides nothing outside it.
+fn covers(hwnd: HWND, ex: u32, framed: bool, bounds: Option<Rect>) -> Vec<Rect> {
+    if ex & WS_EX_TRANSPARENT != 0 || ex & WS_EX_LAYERED != 0 && !(framed && opaque(hwnd)) {
+        return Vec::new();
     }
     if let Some(parts) = islands::region(hwnd) {
-        return parts.into_iter().max_by_key(|r| r.width() as i64 * r.height() as i64);
+        return parts;
     }
-    frame_bounds(hwnd).or_else(|| {
+    let bounds = bounds.or_else(|| {
         let mut r = rect_zero();
+        // SAFETY: out-pointer to a RECT.
         (unsafe { GetWindowRect(hwnd, &mut r) } != 0).then(|| from_win(r)).filter(|r| !r.is_empty())
-    })
+    });
+    bounds.into_iter().collect()
 }
 
-/// Visible, not minimised, not cloaked: checked by the caller.
-fn candidate_frame(hwnd: HWND) -> Option<Rect> {
-    // SAFETY: read-only queries on a window handle.
-    unsafe {
-        if IsZoomed(hwnd) != 0 {
-            return None;
-        }
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if style & WS_CAPTION != WS_CAPTION && style & WS_THICKFRAME == 0 {
-            return None;
-        }
-        if ex & WS_EX_TOOLWINDOW != 0 && ex & WS_EX_APPWINDOW == 0 {
-            return None;
-        }
-        if ex & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) != 0 {
-            return None;
-        }
-        let mut class = [0u16; 64];
-        let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
-        let class = String::from_utf16_lossy(&class[..n]);
-        if IGNORED_CLASSES.contains(&class.as_str()) {
-            return None;
-        }
+/// Whether a layered window lets nothing through.
+fn opaque(hwnd: HWND) -> bool {
+    let (mut key, mut alpha, mut flags) = (0u32, 0u8, 0u32);
+    // SAFETY: out-pointers to locals. Fails for windows that are transparent pixel by pixel.
+    let ok = unsafe { GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags) } != 0;
+    ok && flags == LWA_ALPHA && alpha == 255
+}
+
+/// Whether a window with a frame is one people know as a window: not a tool, an overlay, or part
+/// of the desktop.
+fn is_app(hwnd: HWND, ex: u32) -> bool {
+    if ex & WS_EX_TOOLWINDOW != 0 && ex & WS_EX_APPWINDOW == 0 {
+        return false;
     }
-    frame_bounds(hwnd).filter(|f| f.width() >= MIN_SIZE && f.height() >= MIN_SIZE)
+    if ex & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) != 0 {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    // SAFETY: a buffer of the length we pass.
+    let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..n]);
+    !IGNORED_CLASSES.contains(&class.as_str())
 }
-
 unsafe extern "system" fn monitor_cb(monitor: HMONITOR, _hdc: HDC, _clip: *mut RECT, data: LPARAM) -> BOOL {
     // SAFETY: `data` is the &mut Vec passed to EnumDisplayMonitors.
     let monitors = unsafe { &mut *(data as *mut Vec<MonitorRects>) };
@@ -207,4 +211,32 @@ unsafe extern "system" fn monitor_cb(monitor: HMONITOR, _hdc: HDC, _clip: *mut R
         monitors.push(MonitorRects { bounds: from_win(mi.rcMonitor), work: from_win(mi.rcWork) });
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only looks at the windows that are open.
+    #[test]
+    #[ignore = "measures the desktop it runs on"]
+    fn cost_on_this_desktop() {
+        let config = Config::DEFAULT;
+        let nobody = 1 as HWND;
+        let time = |f: &mut dyn FnMut()| {
+            let mut t: Vec<f64> = (0..200)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    f();
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            (t[100], t[197])
+        };
+        let (s, known) = capture(nobody, 1, &config);
+        println!("{} windows on screen, {} visible edges", known.len(), s.edge_count);
+        println!("capture: {:.2?} ms (half, 99%)", time(&mut || drop(capture(nobody, 1, &config))));
+        println!("refresh: {:.2?} ms (half, 99%)", time(&mut || _ = refresh(&s, &known, &config)));
+    }
 }

@@ -31,6 +31,7 @@ use std::collections::VecDeque;
 use crate::config::{Config, flags};
 use crate::geom::Rect;
 use crate::shared::{MonitorRects, Snapshot};
+use crate::visible::{Edge, subtract};
 
 /// Bit mask of the edges being dragged during a resize.
 pub mod edges {
@@ -69,6 +70,15 @@ const SIDES: [Side; 4] = [Side::Left, Side::Top, Side::Right, Side::Bottom];
 impl Side {
     const fn mask(self) -> u8 {
         1 << self as u8
+    }
+
+    const fn opposite(self) -> Side {
+        match self {
+            Side::Left => Side::Right,
+            Side::Top => Side::Bottom,
+            Side::Right => Side::Left,
+            Side::Bottom => Side::Top,
+        }
     }
 
     /// The way this side travels when it runs into something.
@@ -116,18 +126,16 @@ struct Lines {
 }
 
 impl Lines {
-    fn build(windows: &[Rect], monitors: &[MonitorRects], islands: &[Rect], cfg: &Config) -> Self {
+    fn build(edges: &[Edge], monitors: &[MonitorRects], islands: &[Rect], cfg: &Config) -> Self {
         let mut l = Lines::default();
         let f = cfg.flags;
-        for w in windows.iter().filter(|w| !w.is_empty()) {
+        for e in edges {
+            let Some(side) = SIDES.into_iter().find(|s| s.mask() as u32 == e.side) else { continue };
             if f & flags::OUTER_EDGES != 0 {
-                l.push_around(w);
+                l.push(side.opposite(), e.pos, e.lo, e.hi, Rule::Overlap);
             }
             if f & flags::ALIGNED_EDGES != 0 {
-                l.push(Side::Left, w.left, w.top, w.bottom, Rule::Adjacent);
-                l.push(Side::Right, w.right, w.top, w.bottom, Rule::Adjacent);
-                l.push(Side::Top, w.top, w.left, w.right, Rule::Adjacent);
-                l.push(Side::Bottom, w.bottom, w.left, w.right, Rule::Adjacent);
+                l.push(side, e.pos, e.lo, e.hi, Rule::Adjacent);
             }
         }
         let screen = f & flags::SCREEN_EDGES != 0;
@@ -201,35 +209,12 @@ const fn span(r: &Rect, side: Side) -> (i32, i32) {
 
 /// The stretch of `a`'s `side` edge that `b` sits directly against, if any.
 fn shared_span(a: &Rect, b: &Rect, side: Side) -> Option<(i32, i32)> {
-    let opposite = match side {
-        Side::Left => Side::Right,
-        Side::Top => Side::Bottom,
-        Side::Right => Side::Left,
-        Side::Bottom => Side::Top,
-    };
-    if edge(b, opposite) != edge(a, side) {
+    if edge(b, side.opposite()) != edge(a, side) {
         return None;
     }
     let ((a0, a1), (b0, b1)) = (span(a, side), span(b, side));
     let (lo, hi) = (a0.max(b0), a1.min(b1));
     (hi > lo).then_some((lo, hi))
-}
-
-fn subtract(spans: &mut Vec<(i32, i32)>, (c0, c1): (i32, i32)) {
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    for &(a, b) in spans.iter() {
-        if c1 <= a || c0 >= b {
-            out.push((a, b));
-            continue;
-        }
-        if c0 > a {
-            out.push((a, c0));
-        }
-        if c1 < b {
-            out.push((c1, b));
-        }
-    }
-    *spans = out;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,12 +402,13 @@ pub struct Session {
 
 impl Session {
     pub fn new(windows: &[Rect], monitors: &[MonitorRects], cfg: Config) -> Self {
-        Self::with_islands(windows, monitors, &[], cfg)
+        let edges: Vec<Edge> = windows.iter().filter(|w| !w.is_empty()).flat_map(Edge::around).collect();
+        Self::with_islands(&edges, monitors, &[], cfg)
     }
 
-    pub fn with_islands(windows: &[Rect], monitors: &[MonitorRects], islands: &[Rect], cfg: Config) -> Self {
+    pub fn with_islands(edges: &[Edge], monitors: &[MonitorRects], islands: &[Rect], cfg: Config) -> Self {
         Self {
-            lines: Lines::build(windows, monitors, islands, &cfg),
+            lines: Lines::build(edges, monitors, islands, &cfg),
             cfg,
             x: Detent::default(),
             y: Detent::default(),
@@ -434,14 +420,14 @@ impl Session {
     }
 
     pub fn from_snapshot(s: &Snapshot) -> Self {
-        Self::with_islands(s.windows(), s.monitors(), s.islands(), s.config)
+        Self::with_islands(s.edges(), s.monitors(), s.islands(), s.config)
     }
 
     /// Something around the window changed during the drag. What it's held at stays held if it's
     /// still there.
     pub fn update(&mut self, s: &Snapshot) {
         self.cfg = s.config;
-        self.lines = Lines::build(s.windows(), s.monitors(), s.islands(), &s.config);
+        self.lines = Lines::build(s.edges(), s.monitors(), s.islands(), &s.config);
     }
 
     /// Where the window is before its first proposal, so a window already touching something is
@@ -1006,18 +992,31 @@ mod tests {
     fn changes_during_a_drag_keep_or_drop_the_hold() {
         let neighbour = Rect::new(800, 100, 1200, 500);
         let mut snap = Snapshot::empty();
-        snap.push_window(neighbour);
+        Edge::around(&neighbour).into_iter().for_each(|e| _ = snap.push_edge(e));
         let mut s = Session::from_snapshot(&snap);
         assert_eq!(drag(&mut s, at(450, 200, 300, 200), &[(530, 200)], 1).right, 800);
         // Another window comes first in the list: still held.
-        snap.windows[0] = Rect::new(0, 900, 100, 1000);
-        snap.push_window(neighbour);
+        snap.edge_count = 0;
+        for r in [Rect::new(0, 900, 100, 1000), neighbour] {
+            Edge::around(&r).into_iter().for_each(|e| _ = snap.push_edge(e));
+        }
         s.update(&snap);
         assert_eq!(s.on_move(at(531, 200, 300, 200), 2000.0, false).right, 800);
         // The neighbour closes: free.
-        snap.window_count = 1;
+        snap.edge_count = 4;
         s.update(&snap);
         assert_eq!(s.on_move(at(532, 200, 300, 200), 2016.0, false).left, 532);
+    }
+
+    #[test]
+    fn a_hidden_part_of_an_edge_is_no_wall() {
+        // The left side of the window at 800 shows from 100 to 300; the rest is behind another.
+        let edge = Edge { side: edges::LEFT as u32, pos: 800, lo: 100, hi: 300 };
+        let session = || Session::with_islands(&[edge], &[], &[], Config::DEFAULT);
+        assert_eq!(drag(&mut session(), at(450, 400, 300, 200), &[(560, 400)], 1).left, 560);
+        assert_eq!(drag(&mut session(), at(450, 200, 300, 200), &[(560, 200)], 1).right, 800);
+        // Held at the part that shows and slid down past it: free.
+        assert_eq!(drag(&mut session(), at(450, 200, 300, 200), &[(560, 200), (560, 400)], 1).left, 560);
     }
 
     #[test]

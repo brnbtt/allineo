@@ -349,7 +349,10 @@ fn run() {
     } else {
         println!("skipped: islands in a reserved strip (nothing is reserved right now)");
     }
+    taskbar(screen, work, strip);
     maximised(screen, work);
+    hidden_edges(screen);
+    many_windows(screen, &agent);
     std::thread::spawn(scaled).join().unwrap();
     agent = agent_comes_and_goes(agent, screen);
     drop(agent);
@@ -481,6 +484,141 @@ fn islands(s: [i32; 4], work: [i32; 4], thick: i32) {
     place(&w, [s[0] + 1100, s[1] + 700, s[0] + 1400, s[1] + 1100]);
     check("other windows still count while a panel is open", Drag::start(&w, 0).by(130, 0)[2], s[0] + 1500);
     drop(other);
+}
+
+/// The taskbar of Windows, alone and with islands drawn over it.
+fn taskbar(s: [i32; 4], work: [i32; 4], strip: i32) {
+    if strip == 0 {
+        println!("skipped: the taskbar (nothing is reserved right now)");
+        return;
+    }
+    let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    let _taskbar = create("Shell_TrayWnd", WS_POPUP, ex, null_mut(), [s[0], work[3], s[2] - s[0], strip]);
+    let at = [s[0] + 1300, work[3] - 480, s[0] + 1600, work[3] - 80];
+    let w = window(at);
+    check("Windows taskbar: a wall all along", Drag::start(&w, 0).by(0, 130)[3], work[3]);
+    place(&w, at);
+    check("Windows taskbar: resizing stops there too", Drag::start(&w, 6).by(0, 130)[3], work[3]);
+    let bar = create("SmoothShell", WS_POPUP, ex | WS_EX_NOACTIVATE, null_mut(), [0, 0, 1, 1]);
+    set_islands(&bar, s, strip * 81 / 87, &[(s[0], s[0] + 1277), (s[0] + 1629, s[0] + 2211)], None);
+    place(&w, at);
+    check("Windows taskbar with islands over it: still a wall", Drag::start(&w, 0).by(0, 130)[3], work[3]);
+}
+
+fn raise(w: &Win) {
+    unsafe { SetWindowPos(w.0, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    pump(30);
+}
+
+fn hidden_edges(s: [i32; 4]) {
+    let (x, y) = (s[0] + 1200, s[1] + 300);
+    let below = window([x, y, x + 800, y + 1200]);
+    // Two windows that only together hide the left side of `below`, from its top down to 800.
+    let upper = window([x - 40, y - 100, x + 300, y + 400]);
+    let lower = window([x - 60, y + 400, x + 300, y + 800]);
+    let w = window([x - 500, y + 275, x - 100, y + 525]);
+
+    // Pushed through the two in front, then slowly on over the hidden side.
+    let over = |w: &Win| {
+        place(w, [x - 420, y + 275, x - 20, y + 525]);
+        Drag::start(w, 0).by(60, 0)[2]
+    };
+    check("a side hidden by two windows together doesn't stop", over(&w), x + 40);
+    place(&w, [x - 500, y + 900, x - 100, y + 1150]);
+    check("the part of it that shows does", Drag::start(&w, 0).by(160, 0)[2], x);
+
+    // The windows in front change while a window is on its way.
+    place(&w, [x - 440, y + 275, x - 40, y + 525]);
+    let mut d = Drag::start(&w, 0);
+    d.by(10, 0);
+    place(&upper, [x + 1000, y - 100, x + 1340, y + 400]);
+    pump(250);
+    check("a window in front moves away during the drag: its edge counts again", d.by(60, 0)[2], x);
+    place(&upper, [x - 40, y - 100, x + 300, y + 400]);
+    pump(250);
+    check("and comes back: free", d.by(1, 0)[2], x + 31);
+    drop(d);
+    place(&w, [x - 430, y + 275, x - 30, y + 525]);
+    let mut d = Drag::start(&w, 0);
+    d.by(10, 0);
+    raise(&below);
+    raise(&w);
+    pump(250);
+    check("the window behind comes to the front during the drag: it counts", d.by(60, 0)[2], x);
+    drop(d);
+    drop((upper, lower));
+    place(&w, [x - 440, y + 275, x - 40, y + 525]);
+    let mut d = Drag::start(&w, 0);
+    d.by(10, 0);
+    let opened = window([x - 25, y - 100, x + 300, y + 800]);
+    pump(250);
+    d.by(10, 0);
+    check("a window opens in front during the drag: stops at that one", d.by(20, 0)[2], x - 25);
+    drop(d);
+    drop(opened);
+
+    // What a program puts over its own window doesn't hide that window's edges.
+    let glow = create(
+        "allineoHiddenGlow",
+        WS_POPUP,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        below.0,
+        [x - 10, y - 10, 820, 1220],
+    );
+    place(&w, [x - 440, y + 275, x - 40, y + 525]);
+    check("a glow around a window doesn't hide it", Drag::start(&w, 0).by(80, 0)[2], x);
+    drop(glow);
+}
+
+/// How long a program waits for the hook, and what the agent costs, with lots of windows open.
+fn many_windows(s: [i32; 4], agent: &Agent) {
+    use std::os::windows::io::AsRawHandle;
+    let cpu_ms = || {
+        let mut t = [0u64; 4];
+        let [a, b, c, d] = &mut t;
+        let (h, p) = (agent.0.as_raw_handle(), |v: &mut u64| (v as *mut u64).cast());
+        unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(h, p(a), p(b), p(c), p(d)) };
+        (t[2] + t[3]) as f64 / 10_000.0
+    };
+    let mut others = Vec::new();
+    for n in [0, 50, 200] {
+        while others.len() < n {
+            let i = others.len() as i32;
+            let (x, y) = (s[0] + 700 + (i % 20) * 60, s[1] + 40 + (i / 20) * 90 + i % 7);
+            others.push(styled([x, y, x + 700, y + 500], WS_OVERLAPPEDWINDOW, 0));
+        }
+        let w = window([s[0] + 100, s[1] + 300, s[0] + 500, s[1] + 700]);
+        let mut d = Drag::start(&w, 0);
+        d.by(1, 0);
+        let (cpu, start) = (cpu_ms(), std::time::Instant::now());
+        let mut waits = Vec::new();
+        let mut i = 0;
+        while start.elapsed() < Duration::from_secs(3) {
+            i += 1;
+            // Something changes all the time: the worst case, everything is looked at and sent again.
+            if let Some(o) = others.first() {
+                let y = s[1] + 40 + i % 50;
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                unsafe { SetWindowPos(o.0, null_mut(), s[0] + 700, y, 0, 0, flags) };
+            }
+            let mut r = RECT { left: d.at[0] + i, top: d.at[1], right: d.at[2] + i, bottom: d.at[3] };
+            let t = std::time::Instant::now();
+            unsafe { SendMessageW(w.0, WM_MOVING, 0, &raw mut r as LPARAM) };
+            waits.push(t.elapsed().as_secs_f64() * 1e6);
+            pump(4);
+        }
+        let share = (cpu_ms() - cpu) / start.elapsed().as_secs_f64() / 10.0;
+        drop(d);
+        waits.sort_by(f64::total_cmp);
+        let at = |q: f64| waits[((waits.len() - 1) as f64 * q) as usize];
+        println!(
+            "     {n} windows: hook per mouse move {:.0} us, 99% under {:.0} us, worst {:.0} us; agent {share:.1}% of one core",
+            at(0.5),
+            at(0.99),
+            at(1.0)
+        );
+        check(&format!("smooth with {n} other windows"), at(0.99) < 2000.0, true);
+    }
 }
 
 fn maximised(s: [i32; 4], work: [i32; 4]) {

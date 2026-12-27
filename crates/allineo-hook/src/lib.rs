@@ -283,10 +283,10 @@ fn start(hwnd: HWND, session_id: u32, snapshot: &Snapshot, rect: &RECT) -> Activ
     let (dpi, outer) = DpiMap::capture(hwnd);
     let insets = measure_insets(hwnd, outer).unwrap_or(snapshot.insets);
     trace!(
-        "session {session_id} for {hwnd:?}: {} windows, identity {} scale {:.3}x{:.3}",
-        snapshot.window_count, dpi.identity, dpi.sx, dpi.sy
+        "session {session_id} for {hwnd:?}: {} edges, identity {} scale {:.3}x{:.3}",
+        snapshot.edge_count, dpi.identity, dpi.sx, dpi.sy
     );
-    trace!("  windows {:?} insets {insets:?}", snapshot.windows());
+    trace!("  edges {:?} insets {insets:?}", snapshot.edges());
     let mut session = Session::from_snapshot(snapshot);
     session.start_at(insets.shrink(outer), insets.shrink(dpi.to_physical(*rect)));
     Active {
